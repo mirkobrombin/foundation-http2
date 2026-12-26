@@ -80,6 +80,7 @@ task greet($call http2.Call) void {
     const sent = $sending.wait()
     sent else reason {
         print(http2.Reason(reason))
+        return
     }
 }
 
