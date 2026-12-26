@@ -1,0 +1,190 @@
+package http2
+
+import hpack
+import octets
+import vec
+
+// What this side sends.
+methods desk {
+    // Starts the requests that wait and moves data out, as far as the other
+    // side allows, until there is enough for one time.
+    fn flow(&self) void {
+        while !self.waiting.IsEmpty() && self.isWelcome() {
+            const next = self.waiting.Dequeue() else {
+                break
+            }
+            self.start($next)
+        }
+        while self.out.Len() < 262144 && !self.busy.IsEmpty() {
+            const next = self.busy.Dequeue() else {
+                break
+            }
+            const isBlocked = self.push(next)
+            if isBlocked {
+                self.isFlowing = false
+                return
+            }
+        }
+        self.isFlowing = !self.busy.IsEmpty()
+    }
+
+    // Tells whether the other side takes one more stream.
+    fn isWelcome(self) bool {
+        self.isGreeted && self.open < self.streams && !self.isLeft
+    }
+
+    // Tells whether this connection can still start streams.
+    fn isUsable(self) bool {
+        !self.isLeft && !self.isLeaving && self.nextId < 2147483000
+    }
+
+    // Starts a stream for a request.
+    fn start(&self, $begin begin) void {
+        const id = self.nextId
+        self.nextId += 2
+        const begin {
+            fields
+            data
+            isEnd
+            isHeadOnly
+            parts
+            life
+            ticket as to
+        } = begin
+        var lane = newLane(birth {
+            id = id
+            sendWindow = self.window
+            receiveWindow = octets.Signed(u64.From(self.rules.window))
+            parts = parts
+            watching = spawn watch($life, id, self.orders.clone())
+        })
+        lane.isHeadOnly = isHeadOnly
+        self.open += 1
+        self.seats.Push(seat { id = id lane = .None })
+        const isBare = isEnd && data.IsEmpty()
+        self.putHead(id, fields, isBare)
+        lane.body = data
+        lane.isEnding = isEnd
+        lane.isSendOver = isBare
+        const ticket = ticket { id = id orders = self.orders.clone() }
+        self.ready.Enqueue(.ticket(pass = pass { to = to ticket = ticket }))
+        self.lower($lane)
+    }
+
+    fn putHead(&self, id u64, fields vec.Vec<hpack.Field>, isEnd bool) void {
+        const block = self.encoder.Write(fields)
+        const most = self.frameSize
+        putBlock(&self.out, id, block, most, isEnd)
+    }
+
+    // Takes what a task wants to send.
+    fn post(&self, $errand errand) void {
+        const errand { post reply } = errand
+        const post { id head data isEnd trailers } = post
+        const found = self.lift(id) else {
+            self.tell($reply, .Err(.Gone))
+            return
+        }
+        var lane = found
+        if lane.isSendOver || lane.isEnding {
+            self.tell($reply, .Err(.Gone))
+            self.lower($lane)
+            return
+        }
+        const isBare = isEnd && data.IsEmpty() && trailers.IsEmpty()
+        if !head.IsEmpty() {
+            self.putHead(id, head, isBare)
+            lane.isSendOver = isBare
+        }
+        lane.body.Add(data)
+        lane.isEnding = isEnd
+        lane.trailers = trailers
+        const isWaiting = lane.isEnding || lane.at < lane.body.Len()
+        if lane.isSendOver || !isWaiting {
+            self.tell($reply, .Ok)
+            self.lower($lane)
+            return
+        }
+        lane.replies.Push($reply)
+        self.lower($lane)
+    }
+
+    // Sends one frame of a stream. Gives true when the connection takes no
+    // more data.
+    fn push(&self, id u64) bool {
+        const found = self.lift(id) else {
+            return false
+        }
+        var lane = found
+        lane.isBusy = false
+        if !lane.isReady() {
+            self.lower($lane)
+            return false
+        }
+        const left = lane.body.Len() - lane.at
+        const isBlocked = left > 0 && self.sendWindow <= 0
+        if !isBlocked {
+            self.putData(&lane, left)
+        }
+        self.lower($lane)
+        isBlocked
+    }
+
+    fn putData(&self, &lane lane, left usize) void {
+        var count = left
+        if count > self.frameSize {
+            count = self.frameSize
+        }
+        count = within(count, lane.sendWindow)
+        count = within(count, self.sendWindow)
+        const isAll = count == left
+        const isLast = isAll && lane.isEnding && lane.trailers.IsEmpty()
+        if count > 0 || isLast {
+            const flags u64 = 1 if isLast else 0
+            putFrame(&self.out, count, dataFrame(), flags, lane.id)
+            self.out.AddPart(lane.body, lane.at, lane.at + count)
+            const size = octets.Signed(u64.From(count))
+            lane.at += count
+            lane.sendWindow -= size
+            self.sendWindow -= size
+        }
+        if !isAll return
+        lane.body = octets.New()
+        lane.at = 0
+        if lane.isEnding && !isLast {
+            self.putHead(lane.id, lane.trailers, true)
+        }
+        lane.isSendOver = lane.isEnding
+        self.confirm(&lane)
+    }
+
+    // Tells all who wait that everything is on its way.
+    fn confirm(&self, &lane lane) void {
+        const replies = replace lane.replies with vec.New<Sender<verdict>>()
+        replies.Each(fn(at usize, one Sender<verdict>) void capture(&self) {
+            self.tell(one.clone(), .Ok)
+        })
+    }
+}
+
+// Returns the smaller one of a size and a window.
+fn within(size usize, window i64) usize {
+    if window <= 0 return 0
+    const most = usize.From(octets.Unsigned(window))
+    if size < most return size
+    most
+}
+
+// Tells the connection when nobody uses a stream any more: all who do hold the
+// other end of `life`.
+task watch(
+    $life Receiver<bool>,
+    id u64,
+    $orders Sender<order>
+) void {
+    const received = life.receive()
+    // Nobody sends anything, so this comes when all are gone.
+    discard received
+    // When this fails, the connection is gone.
+    discard orders.send(.free(id = id))
+}

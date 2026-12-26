@@ -1,0 +1,401 @@
+package http2
+
+import octets
+import std.collections
+import std.text
+import std.time
+import stream
+
+// The ends of the channels that a connection uses.
+struct links {
+    // Brings requests. When nobody can ask any more, the connection ends after
+    // those that it has.
+    asks Receiver<begin>
+    orders Receiver<order>
+    // Takes the requests of clients.
+    calls Sender<Call>
+    // Takes the end of `asks` when the connection takes no more requests.
+    back Sender<Receiver<begin>>
+}
+
+// Tells how long to wait for the other side.
+struct clock {
+    patience u64
+    idle u64
+    // Holds when something came last.
+    heard u64
+    calmed u64
+    isPinged bool
+    // Counts what happened since something was sent.
+    rounds u64
+}
+
+fn now() u64 {
+    time.MonotonicNow().Nanoseconds()
+}
+
+fn nanosecondsOf(duration time.Duration) u64 {
+    if duration.Nanoseconds() < 1 return 1
+    octets.Unsigned(duration.Nanoseconds())
+}
+
+fn newClock(patience time.Duration, idle time.Duration) clock {
+    clock {
+        patience = nanosecondsOf(patience)
+        idle = nanosecondsOf(idle)
+        heard = now()
+        calmed = now()
+        isPinged = false
+        rounds = 0
+    }
+}
+
+methods clock {
+    // Returns how many nanoseconds to wait for something to happen.
+    fn rest(self, desk desk) u64 {
+        if desk.isFlowing || !desk.out.IsEmpty() return 0
+        var limit = self.patience
+        if desk.isIdling() {
+            limit = self.idle
+        }
+        const gone = now() - self.heard
+        if gone >= limit return 0
+        limit - gone
+    }
+
+    fn hear(&self) void {
+        self.heard = now()
+        self.isPinged = false
+    }
+
+    // Tells whether to send now, though more may come.
+    fn isFull(&self, desk desk) bool {
+        if desk.out.IsEmpty() {
+            self.rounds = 0
+            return false
+        }
+        self.rounds += 1
+        self.rounds > 16 || desk.out.Len() >= 262144
+    }
+
+    // Forgets a part of what was too much, each second.
+    fn calm(&self, &desk desk) void {
+        if self.heard - self.calmed < 1000000000 return
+        self.calmed = self.heard
+        desk.noise = desk.noise / 4
+    }
+
+    // Does what is due when nothing came for long. Tells whether the other
+    // side is gone.
+    fn beat(&self, &desk desk) bool {
+        if desk.isIdling() {
+            desk.leave()
+            return false
+        }
+        if self.isPinged return true
+        self.isPinged = true
+        self.heard = now()
+        desk.ping()
+        false
+    }
+}
+
+methods desk {
+    // Tells whether there is nothing to wait for.
+    fn isIdling(self) bool {
+        self.open == 0 && self.isGreeted && self.waiting.IsEmpty()
+    }
+
+    fn ping(&self) void {
+        putFrame(&self.out, 8, pingFrame(), 0, 0)
+        self.out.PushBig(0, 8)
+    }
+
+    fn takeOut(&self) octets.Octets {
+        replace self.out with octets.New()
+    }
+
+    fn takeReady(&self) own collections.Queue<delivery> {
+        replace self.ready with collections.NewQueue<delivery>()
+    }
+
+    // Ends all, for the connection is over.
+    fn die(&self, reason Error) void {
+        self.isLeft = true
+        self.busy = collections.NewQueue<u64>()
+        // Those that did not start notice that they are gone, and ask again.
+        self.waiting = collections.NewQueue<begin>()
+        self.cutFrom(0, reason)
+    }
+}
+
+// A connection at work.
+struct pulse {
+    // Is nothing when the connection was lost.
+    line Option<own stream.Stream>
+    desk desk
+    clock clock
+    isOver bool
+    // Tells why it is over.
+    why Error
+}
+
+methods pulse {
+    fn fail(&self, reason Error) void {
+        self.isOver = true
+        self.why = copyError(reason)
+    }
+
+    // Reads what has come. When the other side did something wrong, it is told
+    // and the connection ends.
+    fn read(&self) void {
+        const held = replace self.line with .None
+        const line = held else {
+            return
+        }
+        var current = line
+        const found = self.desk.take(&current)
+        self.line = .Some(current)
+        const fault = found else {
+            return
+        }
+        const last = self.desk.lastId
+        putLeave(&self.desk.out, last, fault.code, fault.words)
+        self.fail(.Damaged(reason = text.Copy(fault.words)))
+    }
+
+    // Does what is due when nothing has happened for the time to wait.
+    fn beat(&self) void {
+        if !self.desk.out.IsEmpty() {
+            // Nothing more comes to go out together.
+            self.clock.rounds = 100
+            return
+        }
+        if self.desk.isFlowing return
+        if self.clock.beat(&self.desk) {
+            self.fail(.Network(error = .Timeout))
+        }
+    }
+}
+
+// Speaks HTTP/2 over a connection until it ends, and then waits until no task
+// uses its streams any more.
+task talk(
+    $line own stream.Stream,
+    $begun desk,
+    $links links,
+    $timing clock
+) void {
+    var pulse = own pulse {
+        line = .None
+        desk = begun
+        clock = timing
+        isOver = false
+        why = .Gone
+    }
+    const links { asks orders calls back } = links
+    const started = line.ListenWith(8192)
+    const live = started else reason {
+        pulse.desk.die(.Network(error = reason))
+        // Whoever kept it may be gone.
+        discard back.send(asks)
+        const ending = spawn linger($pulse, $orders, $calls)
+        $ending.wait()
+        return
+    }
+    const stream.Live { Stream Arrivals Listening } = live
+    pulse.line = .Some(Stream)
+    pulse.desk.greet()
+    pulse.read()
+    var inbox = asks
+    const Channel { sender as quiet receiver as silence } = channel<begin>(1)
+    var spare = Option<Receiver<begin>>.Some(silence)
+    while true {
+        const stepping = spawn step($pulse, calls.clone())
+        const stepped = $stepping.wait()
+        pulse = stepped
+        if pulse.isOver {
+            break
+        }
+        if !pulse.desk.isUsable() {
+            const other = replace spare with .None
+            match other {
+                Some(empty): {
+                    const mine = replace inbox with empty
+                    // Whoever kept it may be gone.
+                    discard back.send(mine)
+                }
+                None: {}
+            }
+        }
+        const patience = pulse.clock.rest(pulse.desk)
+        select {
+            const begin = inbox.receive(): pulse.desk.waiting.Enqueue($begin)
+            const order = orders.receive(): pulse.desk.obey($order)
+            const arrival = Arrivals.receive(): {
+                const absorbing = spawn absorb($pulse, $arrival)
+                const absorbed = $absorbing.wait()
+                pulse = absorbed
+            }
+            timeout patience: {
+                pulse.beat()
+            }
+            else error: {
+                // Nobody can ask any more. When that is known already, this
+                // task shall end.
+                pulse.isOver = spare.IsNone()
+                pulse.desk.leave()
+            }
+        }
+    }
+    if spare.IsSome() {
+        // The next connection goes on with those who ask.
+        discard back.send(inbox)
+    }
+    discard quiet
+    const parting = spawn part($pulse, $Arrivals, $Listening)
+    const parted = $parting.wait()
+    const ending = spawn linger($parted, $orders, $calls)
+    $ending.wait()
+}
+
+// Hands out what is ready and sends what is due.
+task step($from own pulse, $calls Sender<Call>) own pulse {
+    var pulse = from
+    if pulse.isOver return pulse
+    pulse.desk.flow()
+    const handing = spawn hand(pulse.desk.takeReady(), $calls)
+    $handing.wait()
+    if pulse.desk.isDone() {
+        pulse.isOver = true
+        return pulse
+    }
+    if !pulse.clock.isFull(pulse.desk) return pulse
+    pulse.clock.rounds = 0
+    const writing = spawn send($pulse)
+    const written = $writing.wait()
+    written
+}
+
+// Sends all that is to be sent.
+task send($from own pulse) own pulse {
+    var pulse = from
+    const held = replace pulse.line with .None
+    const line = held else {
+        return pulse
+    }
+    const writing = line.Write(pulse.desk.takeOut())
+    const written = $writing.wait()
+    match written {
+        Ok(next): {
+            pulse.line = .Some(next)
+        }
+        Err(reason): pulse.fail(.Network(error = reason))
+    }
+    pulse
+}
+
+// Takes what came from the network.
+task absorb($from own pulse, $arrival stream.Arrival) own pulse {
+    var pulse = from
+    const held = replace pulse.line with .None
+    const line = held else {
+        return pulse
+    }
+    const entering = line.Enter($arrival)
+    const entered = $entering.wait()
+    match entered {
+        Ok(next): {
+            pulse.line = .Some(next)
+            pulse.clock.hear()
+            pulse.clock.calm(&pulse.desk)
+            pulse.read()
+        }
+        Err(reason): pulse.fail(.Network(error = reason))
+    }
+    pulse
+}
+
+// Sends the last bytes and ends the connection.
+task part(
+    $from own pulse,
+    $arrivals Receiver<stream.Arrival>,
+    $listening own stream.Listening
+) own pulse {
+    const sending = spawn send($from)
+    var pulse = $sending.wait()
+    const held = replace pulse.line with .None
+    match held {
+        Some(line): {
+            const closing = line.Close()
+            $closing.wait()
+            pulse.clock.hear()
+        }
+        None: {}
+    }
+    discard arrivals
+    discard listening
+    const why = copyError(pulse.why)
+    pulse.desk.die(why)
+    pulse
+}
+
+// Waits until no task uses the streams of a connection that is over.
+task linger(
+    $over own pulse,
+    $inbox Receiver<order>,
+    $calls Sender<Call>
+) void {
+    const pulse { line desk as left clock isOver why } = over
+    var desk = left
+    while true {
+        const handing = spawn hand(desk.takeReady(), calls.clone())
+        $handing.wait()
+        if desk.seats.IsEmpty() {
+            return
+        }
+        const received = inbox.receive()
+        const order = received else {
+            return
+        }
+        desk.obey($order)
+    }
+}
+
+// Gives the tasks what is for them. Each of them has room for it.
+task hand(
+    $ready own collections.Queue<delivery>,
+    $calls Sender<Call>
+) void {
+    var left = ready
+    while !left.IsEmpty() {
+        const next = left.Dequeue() else {
+            return
+        }
+        match next {
+            part(gift): {
+                const gift { to part } = gift
+                // Whoever has asked may be gone.
+                discard to.send(part)
+            }
+            verdict(sentence): {
+                const sentence { to verdict } = sentence
+                // Whoever has asked may be gone.
+                discard to.send(verdict)
+            }
+            ticket(pass): {
+                const pass { to ticket } = pass
+                // Whoever has asked may be gone.
+                discard to.send(ticket)
+            }
+            call(call): {
+                // Whoever has asked may be gone.
+                discard calls.send(call)
+            }
+            rest(watching): {
+                $watching.wait()
+                continue
+            }
+        }
+    }
+}

@@ -1,0 +1,511 @@
+package http2
+
+import crew
+import fetch
+import hpack
+import octets
+import std.format
+import std.fs
+import std.text
+import std.time
+import stream
+import tls
+import vec
+
+fn fileOf(name String) String {
+    const out = fs.ReadTextSync("testdata/" + name, 65536) else {
+        panic("cannot read a file")
+    }
+    out
+}
+
+fn messageOf(lines String) message {
+    var fields = vec.New<hpack.Field>()
+    const data = octets.FromText(lines)
+    var at usize = 0
+    while at < data.Len() {
+        const middle = data.Find(61, at) else {
+            break
+        }
+        var end = data.Len()
+        match data.Find(124, at) {
+            Some(place): {
+                end = place
+            }
+            None: {}
+        }
+        fields.Push(hpack.Field {
+            Name = data.Part(at, middle)
+            Value = data.Part(middle + 1, end)
+            IsSecret = false
+        })
+        at = end + 1
+    }
+    readMessage(fields)
+}
+
+test "requests need all their first lines, once and before the others" {
+    expect(messageOf(":method=GET|:scheme=http|:path=/").isRequest())
+    expect(messageOf(":method=GET|:scheme=http|:path=/|a=b").isRequest())
+    expect(messageOf(":method=CONNECT|:authority=a:1").isRequest())
+    expect(!messageOf(":method=GET|:scheme=http").isRequest())
+    expect(!messageOf(":method=GET|:scheme=http|:path=").isRequest())
+    expect(!messageOf(":method=GET|a=b|:scheme=http|:path=/").isRequest())
+    expect(!messageOf(":method=A|:method=B|:scheme=c|:path=/").isRequest())
+    expect(!messageOf(":method=A|:scheme=c|:path=/|:status=200").isRequest())
+    expect(!messageOf(":method=A|:scheme=c|:path=/|:other=1").isRequest())
+}
+
+test "headers of HTTP/1 and odd ones are wrong" {
+    const start = ":method=GET|:scheme=http|:path=/|"
+    expect(messageOf(start + "te=trailers").isRequest())
+    expect(!messageOf(start + "te=gzip").isRequest())
+    expect(!messageOf(start + "connection=close").isRequest())
+    expect(!messageOf(start + "transfer-encoding=chunked").isRequest())
+    expect(!messageOf(start + "Name=a").isRequest())
+    expect(!messageOf(start + "na me=a").isRequest())
+    expect(!messageOf(start + "=a").isRequest())
+    expect(!messageOf(start + "a=b\nc").isRequest())
+    expect(!messageOf(start + "content-length=1x").isRequest())
+    expect(!messageOf(start + "content-length=1|content-length=2").isRequest())
+    expect(messageOf(start + "content-length=12").size == 12)
+}
+
+test "cookies come together again, and answers have a number" {
+    const message = messageOf(":status=204|cookie=a=1|cookie=b=2")
+    expect(message.isAnswer() && message.status == 204)
+    const cookies = message.headers.At("cookie") else {
+        panic("no cookies")
+    }
+    expect(cookies == "a=1; b=2")
+    expect(!messageOf(":status=20").isAnswer())
+    expect(!messageOf(":status=1000").isAnswer())
+    expect(!messageOf("a=b").isAnswer())
+    expect(messageOf("a=b").isTrailer())
+    expect(!messageOf(":status=200").isTrailer())
+}
+
+task echo($parts Receiver<Part>, $answer Answer) void {
+    var headers = fetch.NewHeaders()
+    headers.Add("X-Kind", "echo")
+    const starting = answer.Head(200, headers)
+    const started = $starting.wait()
+    started else {
+        return
+    }
+    while true {
+        const received = parts.receive()
+        const part = received else {
+            return
+        }
+        match part {
+            Data(data): {
+                const sending = answer.Data($data)
+                const sent = $sending.wait()
+                sent else {
+                    return
+                }
+            }
+            End(trailers): {
+                var last = trailers.Copy()
+                last.Add("X-Last", "yes")
+                const ending = answer.EndWith(last)
+                const ended = $ending.wait()
+                ended else reason {
+                    panic(Reason(reason))
+                }
+                return
+            }
+            _: {
+                return
+            }
+        }
+    }
+}
+
+// Answers in the ways that the tests need.
+task reply($call Call) void {
+    const Call { Method Path Host Headers Parts Reading Answer } = call
+    if Path == "/echo" {
+        const echoing = spawn echo($Parts, $Answer)
+        $echoing.wait()
+        return
+    }
+    if Path == "/drop" return
+    if Path == "/wait" {
+        const resting = stream.Rest(time.Milliseconds(300))
+        const isDone = $resting.wait()
+        expect(isDone)
+    }
+    const gathering = Gather($Parts, 1000)
+    const gathered = $gathering.wait()
+    const whole = gathered else {
+        return
+    }
+    var headers = fetch.NewHeaders()
+    headers.Add("X-Host", Host)
+    const size = format.U64(u64.From(whole.Body.Len()))
+    const data = octets.FromText(Method + " " + Path + " " + size)
+    const sending = Answer.Send(200, headers, $data)
+    const sent = $sending.wait()
+    sent else {
+        return
+    }
+}
+
+task answerAll($calls Receiver<Call>) void {
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    while true {
+        const received = calls.receive()
+        const call = received else {
+            break
+        }
+        const sent = tasks.send(spawn reply($call))
+        sent else {
+            break
+        }
+    }
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+struct place {
+    base String
+    port u64
+    running own Running
+    answering Task<void>
+
+    fn close($self) Task<void> {
+        const place { base port running answering } = self
+        spawn closePlace($running, $answering)
+    }
+}
+
+task closePlace($running own Running, $answering Task<void>) void {
+    const closing = $running.Close()
+    $closing.wait()
+    $answering.wait()
+}
+
+fn openPlace(isSecure bool) own place {
+    var config = At("127.0.0.1", 0)
+    config.Patience = time.Seconds(5)
+    var base = "http://127.0.0.1:"
+    if isSecure {
+        const secure = tls.As(fileOf("server.pem"), fileOf("server.key"))
+        config.Secure = .Some(secure)
+        base = "https://127.0.0.1:"
+    }
+    const listened = Listen(config)
+    const server = listened else reason {
+        panic(Reason(reason))
+    }
+    const Server { Port Calls Running } = server
+    own place {
+        base = base + format.U64(Port)
+        port = Port
+        running = Running
+        answering = spawn answerAll($Calls)
+    }
+}
+
+fn open() own Client {
+    var config = fetch.Usual()
+    config.Patience = time.Seconds(5)
+    // The certificate of the tests is for a name that nobody has.
+    config.IsUnchecked = true
+    Open(config)
+}
+
+fn wordsIn(outcome Result<Response, Error>) String {
+    match outcome {
+        Ok(answer): {
+            const words = answer.Text() else {
+                return "no text"
+            }
+            format.U64(answer.Status) + " " + words
+        }
+        Err(reason): Reason(reason)
+    }
+}
+
+task askMany($handle Handle, $base String, count u64) u64 {
+    var fine u64 = 0
+    var at u64 = 0
+    while at < count {
+        const path = "/many/" + format.U64(at)
+        const asking = handle.Send(fetch.Get(base + path))
+        const asked = $asking.wait()
+        if wordsIn(asked) == "200 GET " + path + " 0" {
+            fine += 1
+        }
+        at += 1
+    }
+    fine
+}
+
+test "a client and a server speak with each other" {
+    const place = openPlace(false)
+    const client = open()
+    const getting = client.Handle.Send(fetch.Get(place.base + "/a?b=c"))
+    const got = $getting.wait()
+    expect(wordsIn(got) == "200 GET /a?b=c 0")
+    const data = octets.FromText("some data")
+    const posting = client.Handle.Send(
+        fetch.Post(place.base + "/b", "text/plain", data)
+    )
+    const posted = $posting.wait()
+    expect(wordsIn(posted) == "200 POST /b 9")
+    const asking = client.Handle.Send(fetch.New("HEAD", place.base + "/c"))
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        panic(Reason(reason))
+    }
+    const size = answer.Headers.At("content-length") else {
+        panic("no size")
+    }
+    const host = answer.Headers.At("x-host") else {
+        panic("no host")
+    }
+    expect(answer.IsFine() && answer.Body.IsEmpty() && size == "9")
+    expect(host == "127.0.0.1:" + format.U64(place.port))
+    const closing = $client.Close()
+    $closing.wait()
+    const ending = $place.close()
+    $ending.wait()
+}
+
+test "many tasks share a connection with TLS" {
+    const place = openPlace(true)
+    const client = open()
+    var tasks = vec.New<Task<u64>>()
+    while tasks.Len() < 200 {
+        const base = text.Copy(place.base)
+        tasks.Push(spawn askMany(client.Handle.Clone(), $base, 10))
+    }
+    var fine u64 = 0
+    while !tasks.IsEmpty() {
+        const next = tasks.Pop() else {
+            break
+        }
+        const count = $next.wait()
+        fine += count
+    }
+    expect(fine == 2000)
+    const closing = $client.Close()
+    $closing.wait()
+    const ending = $place.close()
+    $ending.wait()
+}
+
+task pour($feed Sender<fetch.Feed>, count u64) void {
+    var at u64 = 0
+    while at < count {
+        var data = octets.New()
+        data.Resize(100001, at)
+        const sent = feed.send(.Data(data = data))
+        sent else {
+            return
+        }
+        at += 1
+    }
+    // The request may have failed.
+    discard feed.send(.End)
+}
+
+test "large bodies flow both ways at once" {
+    const place = openPlace(false)
+    const client = open()
+    const Channel { sender receiver } = channel<fetch.Feed>(1)
+    var request = fetch.New("PUT", place.base + "/echo")
+    const source = fetch.Source { Feed = receiver Size = .None }
+    request.Body = .Pieces(source = source)
+    const pouring = spawn pour($sender, 100)
+    const asking = client.Handle.Send($request)
+    const asked = $asking.wait()
+    const answer = asked else reason {
+        panic(Reason(reason))
+    }
+    $pouring.wait()
+    expect(answer.Body.Len() == 10000100)
+    var at usize = 0
+    while at < answer.Body.Len() {
+        expect(answer.Body.At(at) == u64.From(at) / 100001)
+        at += 997
+    }
+    const last = answer.Trailers.At("x-last") else {
+        panic("no trailer")
+    }
+    expect(last == "yes")
+    const closing = $client.Close()
+    $closing.wait()
+    const ending = $place.close()
+    $ending.wait()
+}
+
+test "what fails says so, and the connection goes on" {
+    const place = openPlace(false)
+    const client = open()
+    const dropping = client.Handle.Send(fetch.Get(place.base + "/drop"))
+    const dropped = $dropping.wait()
+    expect(wordsIn(dropped) == "the other side ended it: a fault there")
+    var data = octets.New()
+    data.Resize(5000, 1)
+    var request = fetch.Post(place.base + "/echo", "text/plain", data)
+    request.Limit = 4999
+    const asking = client.Handle.Send($request)
+    const asked = $asking.wait()
+    expect(wordsIn(asked) == "the body is too large")
+    var odd = fetch.Get(place.base + "/")
+    odd.Headers.Add("a b", "c")
+    const trying = client.Handle.Send($odd)
+    const tried = $trying.wait()
+    expect(wordsIn(tried) == "the request is wrong: a header is wrong")
+    const Channel { sender receiver } = channel<fetch.Feed>(1)
+    var half = fetch.New("POST", place.base + "/half")
+    const source = fetch.Source { Feed = receiver Size = .None }
+    half.Body = .Pieces(source = source)
+    discard sender
+    const leaving = client.Handle.Send($half)
+    const left = $leaving.wait()
+    expect(wordsIn(left) == "it is over")
+    const getting = client.Handle.Send(fetch.Get(place.base + "/fine"))
+    const got = $getting.wait()
+    expect(wordsIn(got) == "200 GET /fine 0")
+    const closing = $client.Close()
+    $closing.wait()
+    const ending = $place.close()
+    $ending.wait()
+}
+
+test "a server that closes answers what it has, and clients come back" {
+    const place = openPlace(false)
+    const port = place.port
+    const base = text.Copy(place.base)
+    const client = open()
+    const waiting = client.Handle.Send(fetch.Get(base + "/wait"))
+    const resting = stream.Rest(time.Milliseconds(100))
+    const isDone = $resting.wait()
+    expect(isDone)
+    const ending = $place.close()
+    $ending.wait()
+    const waited = $waiting.wait()
+    expect(wordsIn(waited) == "200 GET /wait 0")
+    const failing = client.Handle.Send(fetch.Get(base + "/gone"))
+    const failed = $failing.wait()
+    expect(wordsIn(failed) == "the connection was refused")
+    const listened = Listen(At("127.0.0.1", port))
+    const server = listened else reason {
+        panic(Reason(reason))
+    }
+    const Server { Port Calls Running } = server
+    const answering = spawn answerAll($Calls)
+    const asking = client.Handle.Send(fetch.Get(base + "/again"))
+    const asked = $asking.wait()
+    expect(wordsIn(asked) == "200 GET /again 0")
+    const closing = $client.Close()
+    $closing.wait()
+    const stopping = $Running.Close()
+    $stopping.wait()
+    $answering.wait()
+}
+
+// Sends frames as they are and returns all that comes until the server ends
+// the connection.
+task raw(port u64, $data octets.Octets) octets.Octets {
+    const dialing = stream.Dial(stream.To("127.0.0.1", port))
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        panic(stream.Reason(reason))
+    }
+    const writing = line.Write($data)
+    const written = $writing.wait()
+    const sent = written else reason {
+        panic(stream.Reason(reason))
+    }
+    var current = sent
+    var out = octets.New()
+    while true {
+        const reading = current.More()
+        const read = $reading.wait()
+        const next = read else {
+            break
+        }
+        current = next
+        out.Add(current.Take(current.Len()))
+    }
+    out
+}
+
+// Returns the number with which a server says goodbye, or 99.
+fn farewell(data octets.Octets) u64 {
+    var at usize = 0
+    while at + 17 <= data.Len() {
+        const size = usize.From(data.Big(at, 3))
+        if data.At(at + 3) == 7 return data.Big(at + 13, 4)
+        at += 9 + size
+    }
+    99
+}
+
+fn bytesOf(hex String) octets.Octets {
+    const out = octets.FromHex(hex) else {
+        panic("wrong hex")
+    }
+    out
+}
+
+test "a client that breaks the rules is told why and left" {
+    const place = openPlace(false)
+    const settings = "000000040000000000"
+    var cases = vec.New<String>()
+    var codes = vec.New<u64>()
+    // The first frame is not the settings.
+    cases.Push("0000080600000000000000000000000000")
+    codes.Push(1)
+    // A frame is larger than allowed.
+    cases.Push(settings + "004001000000000001")
+    codes.Push(6)
+    // Data comes for a stream that never was.
+    cases.Push(settings + "00000100000000000161")
+    codes.Push(1)
+    // A client uses an even number.
+    cases.Push(settings + "000001010500000002" + "82")
+    codes.Push(1)
+    // The headers cannot be read.
+    cases.Push(settings + "000001010500000001" + "80")
+    codes.Push(9)
+    // Something comes between two parts of the headers.
+    cases.Push(settings + "000001010100000001" + "82" + settings)
+    codes.Push(1)
+    // The window grows too much.
+    cases.Push(settings + "0000040800000000007fffffff")
+    codes.Push(3)
+    var at usize = 0
+    while at < cases.Len() {
+        const words = cases.At(at, text.Copy) else {
+            break
+        }
+        var data = preface()
+        data.Add(bytesOf(words))
+        const sending = spawn raw(place.port, $data)
+        const heard = $sending.wait()
+        const code = codes.At(at, fn(one u64) u64 {
+            one
+        }) else {
+            break
+        }
+        expect(farewell(heard) == code)
+        at += 1
+    }
+    const strange = spawn raw(
+        place.port,
+        octets.FromText("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    )
+    const nothing = $strange.wait()
+    expect(nothing.IsEmpty())
+    const ending = $place.close()
+    $ending.wait()
+}

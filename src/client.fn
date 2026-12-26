@@ -1,0 +1,194 @@
+package http2
+
+import fetch
+import octets
+import std.concurrent
+
+// Sends requests, any number at the same time. Give each task a clone of it.
+@concurrent.Transferable()
+struct Handle {
+    config fetch.Config
+    wants Sender<want>
+
+    // Returns another handle to the same client.
+    fn Clone(self) Handle {
+        Handle { config = self.config.Copy() wants = self.wants.clone() }
+    }
+
+    // Sends a request and waits for the whole answer. The server may take the
+    // patience of the client for each piece of it.
+    fn Send(
+        self,
+        $request fetch.Request
+    ) Task<Result<Response, Error>> {
+        const limit = request.Limit
+        const patience = nanosecondsOf(self.config.Patience)
+        const flow = self.Flow($request)
+        spawn gather($flow, limit, patience)
+    }
+
+    // Sends a request and gives the answer piece by piece. When the body of
+    // the request comes in pieces too, both sides can speak at the same time.
+    // A server may be silent for as long as it likes, as long as it is there.
+    fn Flow(self, $request fetch.Request) Flow {
+        const Channel { sender receiver } = channel<Part>(1)
+        Flow {
+            Parts = receiver
+            Sending = spawn answer(self.Clone(), $request, $sender)
+        }
+    }
+}
+
+// An answer that comes piece by piece.
+@concurrent.Transferable()
+struct Flow {
+    // Gives the pieces, in order. The server is told to go on as they are
+    // taken.
+    Parts Receiver<Part>
+    // Holds the task that sends the request. Keep it as long as `Parts`. When
+    // both are dropped before the end, the server is told to stop.
+    Sending Task<void>
+}
+
+// A whole answer.
+@concurrent.Transferable()
+struct Response {
+    // Holds the number that tells what came of it, such as 200 or 404.
+    Status u64
+    // Holds the lines before the body.
+    Headers fetch.Headers
+    // Holds the body.
+    Body octets.Octets
+    // Holds the lines after the body. Most answers have none.
+    Trailers fetch.Headers
+
+    // Tells whether the server did what was asked.
+    fn IsFine(self) bool {
+        self.Status >= 200 && self.Status < 300
+    }
+
+    // Returns the body as a text, or nothing when it is not UTF-8.
+    fn Text(self) Option<String> {
+        self.Body.Text()
+    }
+}
+
+// A whole body.
+@concurrent.Transferable()
+struct Whole {
+    // Holds all bytes.
+    Body octets.Octets
+    // Holds the lines after them. Most bodies have none.
+    Trailers fetch.Headers
+}
+
+// Waits for a whole body, such as that of a request to a server. It fails when
+// there are more bytes than the limit.
+fn Gather(
+    $parts Receiver<Part>,
+    limit usize
+) Task<Result<Whole, Error>> {
+    spawn gatherBody($parts, limit)
+}
+
+task gatherBody(
+    $parts Receiver<Part>,
+    limit usize
+) Result<Whole, Error> {
+    var body = octets.New()
+    while true {
+        const received = parts.receive()
+        const part = received else {
+            return .Err(.Gone)
+        }
+        match part {
+            Head(head): {}
+            Data(data): {
+                if data.Len() > limit - body.Len() return .Err(.TooLarge)
+                body.Add(data)
+            }
+            End(trailers): {
+                return .Ok(Whole { Body = body Trailers = trailers })
+            }
+            Failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Err(.Gone)
+}
+
+// Puts an answer together.
+task gather(
+    $flow Flow,
+    limit usize,
+    patience u64
+) Result<Response, Error> {
+    const Flow { Parts Sending } = flow
+    var status u64 = 0
+    var headers = fetch.NewHeaders()
+    var body = octets.New()
+    while true {
+        var part Part = .Failed(error = .Gone)
+        select {
+            const next = Parts.receive(): {
+                part = next
+            }
+            timeout patience: {
+                part = .Failed(error = .Network(error = .Timeout))
+            }
+            else error: {}
+        }
+        match part {
+            Head(head): {
+                const Head { Status Headers } = head
+                status = Status
+                headers = Headers
+            }
+            Data(data): {
+                if data.Len() > limit - body.Len() return .Err(.TooLarge)
+                body.Add(data)
+            }
+            End(trailers): {
+                $Sending.wait()
+                return .Ok(
+                    Response {
+                    Status = status
+                    Headers = headers
+                    Body = body
+                    Trailers = trailers
+                }
+                )
+            }
+            Failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Err(.Gone)
+}
+
+// Asks servers, with one connection for all requests to the same one.
+struct Client {
+    // Sends requests.
+    Handle Handle
+    keeping Task<void>
+
+    // Closes the connections. It waits until all clones of the handle are gone
+    // and all answers have come.
+    fn Close($self) Task<void> {
+        const Client { Handle keeping } = self
+        discard Handle
+        keeping
+    }
+}
+
+// Makes a client with the settings of `fetch`. It connects when there is
+// something to ask. `Idle` has no meaning here, for one connection is enough.
+fn Open(config fetch.Config) own Client {
+    const Channel { sender receiver } = channel<want>(16)
+    own Client {
+        Handle = Handle { config = config.Copy() wants = sender }
+        keeping = spawn keep(config.Copy(), $receiver)
+    }
+}

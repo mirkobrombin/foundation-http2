@@ -1,0 +1,296 @@
+package http2
+
+import crew
+import std.concurrent
+import std.net
+import std.text
+import std.time
+import stream
+import tls
+import vec
+
+// A server that takes requests from any number of clients at once.
+struct Server {
+    // Holds the port that it listens on, which is of use when the system has
+    // chosen it.
+    Port u64
+    // Gives the requests, from all connections. Start a task for each of them,
+    // so that a slow one does not hold up the others.
+    Calls Receiver<Call>
+    // Holds the tasks of the server. Keep it as long as the server shall run.
+    Running own Running
+}
+
+// The tasks of a server.
+@concurrent.Transferable()
+struct Running {
+    controller own net.TcpListenerController
+    stop Sender<bool>
+    serving Task<void>
+
+    // Stops to listen, tells the clients to ask elsewhere, and waits until all
+    // requests are answered. Go on to take `Calls` meanwhile, or drop them so
+    // that those fail that nobody has taken.
+    fn Close($self) Task<void> {
+        const Running { controller stop serving } = self
+        var closer = controller
+        // It only says whether it was open.
+        discard closer.Close()
+        discard stop
+        serving
+    }
+}
+
+// Starts a server.
+fn Listen(config Config) Result<Server, Error> {
+    const opened = net.Listen(text.Copy(config.Host), config.Port)
+    const listener = opened else reason {
+        return .Err(.Network(error = networkError(reason)))
+    }
+    const controlled = listener.Control()
+    const controller = controlled else reason {
+        return .Err(.Network(error = networkError(reason)))
+    }
+    const port = listener.Port
+    const Channel { sender as calls receiver as Calls } = channel<Call>(64)
+    const Channel { sender as stop receiver as stops } = channel<bool>(1)
+    const running = own Running {
+        controller = controller
+        stop = stop
+        serving = spawn serve(config.Copy(), $listener, $calls, $stops)
+    }
+    .Ok(Server { Port = port Calls = Calls Running = running })
+}
+
+fn networkError(error net.Error) stream.Error {
+    match error {
+        Closed: .Closed
+        Timeout: .Timeout
+        _: .Io
+    }
+}
+
+// A connection that the server knows of. It goes on as long as somebody has
+// `asks`.
+struct guest {
+    number u64
+    asks Sender<begin>
+}
+
+// Keeps the connections until it is told to stop.
+task serve(
+    $config Config,
+    $listener own net.TcpListener,
+    $calls Sender<Call>,
+    $stops Receiver<bool>
+) void {
+    const Channel { sender as brings receiver as arrivals } =
+        channel<own net.TcpConnection>(16)
+    const Channel { sender as leaves receiver as partings } =
+        channel<u64>(256)
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    // The keeper is there as long as this task.
+    discard tasks.send(spawn accept($listener, $brings))
+    var guests = vec.New<guest>()
+    var count u64 = 0
+    var isOpen = true
+    while isOpen {
+        select {
+            const connection = arrivals.receive(): {
+                count += 1
+                const Channel { sender as asks receiver } = channel<begin>(1)
+                guests.Push(guest { number = count asks = asks })
+                const hosting = spawn host(
+                    config.Copy(),
+                    $connection,
+                    $receiver,
+                    calls.clone(),
+                    count,
+                    leaves.clone()
+                )
+                // The keeper is there as long as this task.
+                discard tasks.send(hosting)
+            }
+            const number = partings.receive(): forget(&guests, number)
+            const stop = stops.receive(): {}
+            else error: {
+                isOpen = false
+            }
+        }
+    }
+    // The connections end after the requests that they have.
+    discard guests
+    discard arrivals
+    discard partings
+    discard calls
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+fn forget(&guests vec.Vec<guest>, number u64) void {
+    var place Option<usize> = .None
+    guests.Each(fn(at usize, one guest) void capture(&place, number) {
+        if one.number == number {
+            place = .Some(at)
+        }
+    })
+    const at = place else {
+        return
+    }
+    // The connection is over already.
+    discard guests.Remove(at)
+}
+
+// Takes connections until the listener is closed.
+task accept(
+    $listener own net.TcpListener,
+    $brings Sender<own net.TcpConnection>
+) void {
+    var open = listener
+    while true {
+        const accepting = spawn net.Accept($open)
+        const outcome = $accepting.wait()
+        const net.AcceptOutcome { Listener Value } = outcome
+        open = Listener
+        match Value {
+            Ok(connection): {
+                const sent = brings.send(connection)
+                sent else {
+                    return
+                }
+            }
+            Err(reason): {
+                if isEnd(reason) return
+                // There may be too many connections for a moment.
+                const resting = stream.Rest(time.Milliseconds(50))
+                const isAwake = $resting.wait()
+                if !isAwake return
+            }
+        }
+    }
+}
+
+fn isEnd(error net.Error) bool {
+    match error {
+        Closed: true
+        Cancelled: true
+        _: false
+    }
+}
+
+// Serves one client.
+task host(
+    $config Config,
+    $connection own net.TcpConnection,
+    $asks Receiver<begin>,
+    $calls Sender<Call>,
+    number u64,
+    $leaves Sender<u64>
+) void {
+    const greeting = spawn greetClient(config.Copy(), $connection)
+    const greeted = $greeting.wait()
+    match greeted {
+        Some(line): {
+            const serving = spawn serveClient($config, $line, $asks, $calls)
+            $serving.wait()
+            // When this fails, the server is about to end.
+            discard leaves.send(number)
+        }
+        None: {
+            // The same as above.
+            discard leaves.send(number)
+        }
+    }
+}
+
+// Reads the first words of a client. Gives nothing when it does not speak
+// HTTP/2.
+task greetClient(
+    $config Config,
+    $connection own net.TcpConnection
+) Option<own stream.Stream> {
+    const opened = stream.Over($connection, config.Patience)
+    const line = opened else {
+        return .None
+    }
+    const securing = spawn secure($line, copySecure(config.Secure))
+    const secured = $securing.wait()
+    const safe = secured else {
+        return .None
+    }
+    const wanted = preface()
+    const reading = safe.Need(wanted.Len())
+    const read = $reading.wait()
+    const ready = read else {
+        return .None
+    }
+    var out = ready
+    const words = out.Take(wanted.Len())
+    if words.Equal(wanted) return .Some(out)
+    const closing = out.Close()
+    $closing.wait()
+    .None
+}
+
+task secure(
+    $line own stream.Stream,
+    $config Option<tls.Config>
+) Option<own stream.Stream> {
+    const given = config else {
+        return .Some(line)
+    }
+    var wanted = given
+    wanted.Protocols = vec.New<String>()
+    wanted.Protocols.Push("h2")
+    const securing = line.SecureAs($wanted)
+    const secured = $securing.wait()
+    const safe = secured else {
+        return .None
+    }
+    if safe.Protocol() == "h2" return .Some(safe)
+    const closing = safe.Close()
+    $closing.wait()
+    .None
+}
+
+task serveClient(
+    $config Config,
+    $line own stream.Stream,
+    $asks Receiver<begin>,
+    $calls Sender<Call>
+) void {
+    const Channel { sender receiver } = channel<order>(4096)
+    // A client may have so many requests open, and no more.
+    const Channel { sender as brings receiver as holds } =
+        channel<Call>(config.Streams * 2 + 1)
+    const Channel { sender as back receiver as again } =
+        channel<Receiver<begin>>(1)
+    const desk = newDesk(config.rules(), $sender)
+    const links = links {
+        asks = asks
+        orders = receiver
+        calls = brings
+        back = back
+    }
+    const timing = newClock(config.Patience, config.IdleTime)
+    const passing = spawn pass($holds, $calls)
+    const talking = spawn talk($line, $desk, $links, $timing)
+    $talking.wait()
+    $passing.wait()
+    discard again
+}
+
+// Passes requests on, so that the connection does not wait when nobody takes
+// them.
+task pass($holds Receiver<Call>, $calls Sender<Call>) void {
+    while true {
+        const received = holds.receive()
+        const call = received else {
+            return
+        }
+        // When the server is about to end, the client is told by this.
+        discard calls.send(call)
+    }
+}

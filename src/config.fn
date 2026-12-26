@@ -1,0 +1,93 @@
+package http2
+
+import std.concurrent
+import std.text
+import std.time
+import tls
+
+// Tells how a server behaves.
+@concurrent.Transferable()
+struct Config {
+    // Holds the address of this machine that the server listens on, such as
+    // `0.0.0.0` for all of them.
+    Host String
+    // Holds the port, or 0 to let the system choose one.
+    Port u64
+    // Holds the certificate and the key, or nothing to speak without TLS.
+    // Browsers want TLS. Without it, clients must know that this is HTTP/2.
+    Secure Option<tls.Config>
+    // Holds how long a client may take for its first words, and for a sign of
+    // life while it has requests open.
+    Patience time.Duration
+    // Holds how long a connection without requests is kept.
+    IdleTime time.Duration
+    // Counts the requests that a client may have open on a connection.
+    Streams u64
+    // Counts the bytes of a body that may come before they are taken. All
+    // requests of a connection together may have sixteen times as many.
+    Window usize
+    // Counts the bytes that the headers of a request may have.
+    Headers usize
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            Secure = copySecure(self.Secure)
+            Patience = self.Patience
+            IdleTime = self.IdleTime
+            Streams = self.Streams
+            Window = self.Window
+            Headers = self.Headers
+        }
+    }
+
+    fn rules(self) rules {
+        var out = rulesFor(self.Window)
+        out.isServer = true
+        out.streams = self.Streams
+        out.headers = self.Headers
+        out
+    }
+}
+
+fn copySecure(from Option<tls.Config>) Option<tls.Config> {
+    match from {
+        Some(config): .Some(config.Copy())
+        None: .None
+    }
+}
+
+// Returns the usual settings of a server: up to 128 requests at once on a
+// connection, a MiB for each before they are taken, and 64 KiB of headers.
+fn At(host String, port u64) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = port
+        Secure = .None
+        Patience = time.Seconds(30)
+        IdleTime = time.Seconds(120)
+        Streams = 128
+        Window = 1048576
+        Headers = 65536
+    }
+}
+
+// Bounds the window by what HTTP/2 can say.
+fn rulesFor(window usize) rules {
+    var size = window
+    if size < 65535 {
+        size = 65535
+    }
+    if size > 134217727 {
+        size = 134217727
+    }
+    rules {
+        isServer = false
+        window = size
+        lineWindow = size * 16
+        streams = 0
+        headers = 65536
+    }
+}

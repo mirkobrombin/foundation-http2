@@ -1,0 +1,309 @@
+package http2
+
+import fetch
+import hpack
+import octets
+import std.format
+import std.text
+import vec
+
+// Changes the capital letters of ASCII to small ones.
+fn small(value String) octets.Octets {
+    var out = octets.FromText(value)
+    var at usize = 0
+    while at < out.Len() {
+        const code = out.At(at)
+        if code >= 65 && code <= 90 {
+            out.Set(at, code + 32)
+        }
+        at += 1
+    }
+    out
+}
+
+fn wordsOf(data octets.Octets) String {
+    match data.Text() {
+        Some(words): words
+        None: {
+            // Old programs send letters that are not UTF-8.
+            var out = octets.New()
+            var at usize = 0
+            while at < data.Len() {
+                out.PushCode(data.At(at))
+                at += 1
+            }
+            const words = out.Text() else {
+                return ""
+            }
+            words
+        }
+    }
+}
+
+// Lines about the connection have no meaning in HTTP/2 and are forbidden.
+fn isAboutLine(name String) bool {
+    if name == "connection" || name == "keep-alive" return true
+    if name == "proxy-connection" || name == "upgrade" return true
+    name == "transfer-encoding"
+}
+
+fn isSecret(name String) bool {
+    name == "authorization" || name == "proxy-authorization"
+}
+
+// Adds headers with small names, and leaves out what is only for HTTP/1.
+fn addHeaders(
+    &into vec.Vec<hpack.Field>,
+    headers fetch.Headers
+) void {
+    headers.Each(fn(name String, value String) void capture(&into) {
+        const small = wordsOf(small(name))
+        if isAboutLine(small) || small == "host" return
+        into.Push(hpack.Field {
+            Name = octets.FromText(small)
+            Value = octets.FromText(value)
+            IsSecret = isSecret(small)
+        })
+    })
+}
+
+// Writes what a client asks for.
+fn requestFields(
+    request fetch.Request,
+    route fetch.Route,
+    size Option<u64>
+) vec.Vec<hpack.Field> {
+    var out = vec.New<hpack.Field>()
+    const kind = "https" if route.IsSecure else "http"
+    out.Push(hpack.Text(":method", request.Method))
+    out.Push(hpack.Text(":scheme", kind))
+    match request.Headers.At("host") {
+        Some(host): out.Push(hpack.Text(":authority", host))
+        None: out.Push(hpack.Text(":authority", route.Name))
+    }
+    out.Push(hpack.Text(":path", route.Path))
+    if request.Headers.At("user-agent").IsNone() {
+        out.Push(hpack.Text("user-agent", "foundation-http2"))
+    }
+    if request.Headers.At("accept").IsNone() {
+        out.Push(hpack.Text("accept", "*/*"))
+    }
+    addSize(&out, size)
+    addHeaders(&out, request.Headers)
+    out
+}
+
+fn addSize(&into vec.Vec<hpack.Field>, size Option<u64>) void {
+    match size {
+        Some(count): {
+            into.Push(hpack.Text("content-length", format.U64(count)))
+        }
+        None: {}
+    }
+}
+
+// Writes the start of an answer.
+fn answerFields(
+    status u64,
+    headers fetch.Headers,
+    size Option<u64>
+) vec.Vec<hpack.Field> {
+    var out = vec.New<hpack.Field>()
+    out.Push(hpack.Text(":status", format.U64(status)))
+    if headers.At("content-length").IsNone() {
+        addSize(&out, size)
+    }
+    addHeaders(&out, headers)
+    out
+}
+
+fn trailerFields(headers fetch.Headers) vec.Vec<hpack.Field> {
+    var out = vec.New<hpack.Field>()
+    addHeaders(&out, headers)
+    out
+}
+
+// What a block of headers says.
+struct message {
+    method String
+    scheme String
+    path String
+    host String
+    status u64
+    headers fetch.Headers
+    // Holds the size of the body, or -1 when it is not told.
+    size i64
+    cookies String
+    isWrong bool
+    // Tells that a line without a colon at its start has come.
+    isInner bool
+}
+
+fn newMessage() message {
+    message {
+        method = ""
+        scheme = ""
+        path = ""
+        host = ""
+        status = 0
+        headers = fetch.NewHeaders()
+        size = -1
+        cookies = ""
+        isWrong = false
+        isInner = false
+    }
+}
+
+fn readMessage(fields vec.Vec<hpack.Field>) message {
+    var out = newMessage()
+    fields.Each(fn(at usize, one hpack.Field) void capture(&out) {
+        out.take(one)
+    })
+    if out.cookies != "" {
+        const cookies = text.Copy(out.cookies)
+        out.headers.Add("cookie", cookies)
+    }
+    out
+}
+
+methods message {
+    fn take(&self, one hpack.Field) void {
+        const name = wordsOf(one.Name)
+        const value = wordsOf(one.Value)
+        if one.Name.IsEmpty() || hasBreak(one.Value) {
+            self.isWrong = true
+            return
+        }
+        if one.Name.At(0) == 58 {
+            self.takeFirst(name, value)
+            return
+        }
+        self.isInner = true
+        if !isPlainName(one.Name) || isAboutLine(name) {
+            self.isWrong = true
+        }
+        if name == "te" && value != "trailers" {
+            self.isWrong = true
+        }
+        if name == "content-length" {
+            self.takeSize(value)
+        }
+        if name == "cookie" {
+            // They may come one by one, which saves room.
+            const mark = "" if self.cookies == "" else "; "
+            self.cookies += mark + value
+            return
+        }
+        self.headers.Add(name, value)
+    }
+
+    // Takes a line with a colon. They come first, and each one only once.
+    fn takeFirst(&self, name String, value String) void {
+        if self.isInner {
+            self.isWrong = true
+        }
+        if name == ":method" {
+            const before = replace self.method with text.Copy(value)
+            self.once(before, value)
+            return
+        }
+        if name == ":scheme" {
+            const before = replace self.scheme with text.Copy(value)
+            self.once(before, value)
+            return
+        }
+        if name == ":path" {
+            const before = replace self.path with text.Copy(value)
+            self.once(before, value)
+            return
+        }
+        self.takeOther(name, value)
+    }
+
+    fn takeOther(&self, name String, value String) void {
+        if name == ":authority" {
+            const before = replace self.host with text.Copy(value)
+            self.once(before, "x")
+            return
+        }
+        const number = statusOf(value)
+        if name != ":status" || number == 0 || self.status != 0 {
+            self.isWrong = true
+        }
+        self.status = number
+    }
+
+    fn once(&self, before String, value String) void {
+        if before != "" || value == "" {
+            self.isWrong = true
+        }
+    }
+
+    fn takeSize(&self, value String) void {
+        const size = numberOf(value)
+        if size < 0 || (self.size >= 0 && self.size != size) {
+            self.isWrong = true
+        }
+        self.size = size
+    }
+
+    // Tells whether this is the start of a request.
+    fn isRequest(self) bool {
+        if self.isWrong || self.status != 0 || self.method == "" return false
+        if self.method == "CONNECT" return self.host != "" && self.path == ""
+        self.scheme != "" && self.path != ""
+    }
+
+    // Tells whether this is the start of an answer.
+    fn isAnswer(self) bool {
+        if self.isWrong || self.status == 0 return false
+        self.method == "" && self.path == "" && self.scheme == ""
+    }
+
+    // Tells whether these are lines after a body.
+    fn isTrailer(self) bool {
+        if self.isWrong || self.status != 0 || self.host != "" return false
+        self.method == "" && self.path == "" && self.scheme == ""
+    }
+}
+
+fn statusOf(value String) u64 {
+    const number = numberOf(value)
+    if number < 100 || number > 999 return 0
+    octets.Unsigned(number)
+}
+
+// Reads digits, or returns -1.
+fn numberOf(value String) i64 {
+    const data = octets.FromText(value)
+    if data.IsEmpty() || data.Len() > 18 return -1
+    var out u64 = 0
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code < 48 || code > 57 return -1
+        out = out * 10 + code - 48
+        at += 1
+    }
+    octets.Signed(out)
+}
+
+// Tells whether a name has only signs that it may have. Capital letters are
+// wrong in HTTP/2.
+fn isPlainName(name octets.Octets) bool {
+    var at usize = 0
+    while at < name.Len() {
+        const code = name.At(at)
+        if code <= 32 || code >= 127 || code == 58 return false
+        if code >= 65 && code <= 90 return false
+        at += 1
+    }
+    true
+}
+
+// Tells whether a value has a sign with which other programs could see more
+// lines than there are.
+fn hasBreak(value octets.Octets) bool {
+    value.Find(0, 0).IsSome() || value.Find(10, 0).IsSome() ||
+        value.Find(13, 0).IsSome()
+}

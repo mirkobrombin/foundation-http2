@@ -1,0 +1,42 @@
+package http2
+
+import fetch
+import octets
+import std.concurrent
+
+// The start of an answer.
+@concurrent.Transferable()
+struct Head {
+    // Holds the number that tells what came of it, such as 200 or 404.
+    Status u64
+    // Holds the lines before the body.
+    Headers fetch.Headers
+}
+
+// A piece of what the other side sends.
+enum Part {
+    // Comes first, but only for a client.
+    Head(head Head)
+    // Holds bytes of the body.
+    Data(data octets.Octets)
+    // Tells that all has come, with the lines after the body, if there are
+    // some. This is the last piece.
+    End(trailers fetch.Headers)
+    // Tells what went wrong. This is the last piece.
+    Failed(error Error)
+}
+
+fn sizeOfPart(part Part) usize {
+    match part {
+        Data(data): data.Len()
+        _: 0
+    }
+}
+
+fn isLastPart(part Part) bool {
+    match part {
+        End(trailers): true
+        Failed(error): true
+        _: false
+    }
+}

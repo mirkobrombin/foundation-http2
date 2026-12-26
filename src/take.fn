@@ -1,0 +1,473 @@
+package http2
+
+import fetch
+import octets
+import stream
+import vec
+
+// What the other side sends.
+methods desk {
+    // Takes all whole frames that have come.
+    fn take(&self, &from stream.Stream) Option<fault> {
+        while from.Len() >= 9 {
+            const size = from.At(0) * 65536 + from.At(1) * 256 + from.At(2)
+            if size > u64.From(frameLimit()) {
+                return wrong(wrongSize(), "a frame is too large")
+            }
+            if from.Len() < 9 + usize.From(size) return .None
+            const head = from.Take(9)
+            const frame = frame {
+                kind = head.At(3)
+                flags = head.At(4)
+                id = number31(head, 5)
+            }
+            const data = from.Take(usize.From(size))
+            const fault = self.takeFrame(frame, data)
+            if fault.IsSome() return fault
+        }
+        .None
+    }
+
+    fn takeFrame(&self, frame frame, data octets.Octets) Option<fault> {
+        const kind = frame.kind
+        if self.isBlock {
+            if kind == moreFrame() && frame.id == self.blockFrame.id {
+                return self.takeMore(frame, data)
+            }
+            return wrong(wrongProtocol(), "headers were interrupted")
+        }
+        if !self.isGreeted && kind != settingsFrame() {
+            return wrong(wrongProtocol(), "it does not start with settings")
+        }
+        if kind == dataFrame() return self.takeData(frame, data)
+        if kind == headersFrame() return self.takeHeaders(frame, data)
+        self.takeControl(frame, data)
+    }
+
+    fn takeControl(&self, frame frame, data octets.Octets) Option<fault> {
+        const kind = frame.kind
+        if kind == windowFrame() return self.takeWindow(frame, data)
+        if kind == settingsFrame() return self.takeSettings(frame, data)
+        if kind == resetFrame() return self.takeReset(frame, data)
+        if kind == pingFrame() return self.takePing(frame, data)
+        if kind == leaveFrame() return self.takeLeave(frame, data)
+        self.takeOther(frame, data)
+    }
+
+    fn takeOther(&self, frame frame, data octets.Octets) Option<fault> {
+        if frame.kind == 2 return self.takePriority(frame, data)
+        if frame.kind == 5 {
+            return wrong(wrongProtocol(), "nobody has allowed promises")
+        }
+        if frame.kind == moreFrame() {
+            return wrong(wrongProtocol(), "there are no headers to go on with")
+        }
+        // Others may be from a later version, and are to be ignored.
+        self.annoy()
+    }
+
+    // Counts what an attacker could send without end.
+    fn annoy(&self) Option<fault> {
+        self.noise += 1
+        if self.noise < 10000 return .None
+        wrong(tooMuch(), "this is too much")
+    }
+
+    // Tells whether a stream has never been.
+    fn isIdle(self, id u64) bool {
+        const isTheirs = (id & 1) == 1
+        if self.rules.isServer return !isTheirs || id > self.lastId
+        !isTheirs || id >= self.nextId
+    }
+
+    fn takeData(&self, frame frame, data octets.Octets) Option<fault> {
+        if self.isIdle(frame.id) {
+            return wrong(wrongProtocol(), "data came without headers")
+        }
+        const size = octets.Signed(u64.From(data.Len()))
+        if size > self.receiveWindow {
+            return wrong(wrongFlow(), "more data came than allowed")
+        }
+        self.receiveWindow -= size
+        const body = unpadded(frame, data) else {
+            return wrong(wrongProtocol(), "the padding is wrong")
+        }
+        const found = self.lift(frame.id) else {
+            self.credit(data.Len())
+            return self.takeLate(frame.id)
+        }
+        var lane = found
+        if lane.isReceiveOver {
+            self.credit(data.Len())
+            if !lane.isMuted {
+                self.refuse(&lane, alreadyClosed(), "it goes on after its end")
+            }
+            self.lower($lane)
+            return .None
+        }
+        self.fill(&lane, frame, size, body)
+        self.lower($lane)
+        if !body.IsEmpty() || frame.isLast() return .None
+        self.annoy()
+    }
+
+    // Handles a frame for a stream that is over.
+    fn takeLate(&self, id u64) Option<fault> {
+        if self.isMuted(id) return .None
+        putReset(&self.out, id, alreadyClosed())
+        self.annoy()
+    }
+
+    // Puts data where the task finds it.
+    fn fill(
+        &self,
+        &lane lane,
+        frame frame,
+        size i64,
+        body octets.Octets
+    ) void {
+        const count = body.Len()
+        if size > lane.receiveWindow {
+            self.credit(usize.From(octets.Unsigned(size)))
+            self.refuse(&lane, wrongFlow(), "more data came than allowed")
+            return
+        }
+        lane.receiveWindow -= size
+        const isFine = lane.count(count)
+        const isEarly = !self.rules.isServer && !lane.hasHead
+        if !isFine || isEarly {
+            self.credit(usize.From(octets.Unsigned(size)))
+            self.refuse(&lane, wrongProtocol(), "the body is not as told")
+            return
+        }
+        const extra = usize.From(octets.Unsigned(size)) - count
+        if extra > 0 {
+            self.creditLane(&lane, extra)
+        }
+        lane.data.Add(body)
+        if frame.isLast() {
+            self.end(&lane, fetch.NewHeaders())
+        }
+    }
+
+    // Notes that the other side has said all.
+    fn end(&self, &lane lane, trailers fetch.Headers) void {
+        if lane.left > 0 {
+            self.refuse(&lane, wrongProtocol(), "the body is too short")
+            return
+        }
+        lane.isReceiveOver = true
+        lane.ending = .Some(.End(trailers = trailers.Copy()))
+    }
+
+    fn takeHeaders(&self, frame frame, data octets.Octets) Option<fault> {
+        const isEven = (frame.id & 1) == 0
+        if isEven || (!self.rules.isServer && self.isIdle(frame.id)) {
+            return wrong(wrongProtocol(), "headers came on a wrong stream")
+        }
+        const inner = unpadded(frame, data) else {
+            return wrong(wrongProtocol(), "the padding is wrong")
+        }
+        self.blockFrame = frame {
+            kind = frame.kind
+            flags = frame.flags
+            id = frame.id
+        }
+        const hasPriority = frame.has(32)
+        if hasPriority {
+            if inner.Len() < 5 {
+                return wrong(wrongSize(), "headers are too short")
+            }
+            if number31(inner, 0) == frame.id {
+                return wrong(wrongProtocol(), "a stream depends on itself")
+            }
+            self.block = inner.Part(5, inner.Len())
+        }
+        if !hasPriority {
+            self.block = inner
+        }
+        if frame.has(4) return self.takeBlock()
+        self.isBlock = true
+        .None
+    }
+
+    fn takeMore(&self, frame frame, data octets.Octets) Option<fault> {
+        if self.block.Len() + data.Len() > self.rules.headers {
+            return wrong(tooMuch(), "the headers are too large")
+        }
+        self.block.Add(data)
+        if frame.has(4) return self.takeBlock()
+        self.annoy()
+    }
+
+    // Reads a whole block of headers.
+    fn takeBlock(&self) Option<fault> {
+        self.isBlock = false
+        const block = replace self.block with octets.New()
+        const read = self.decoder.Read(block, self.rules.headers)
+        const fields = read else reason {
+            return wrong(wrongHeaders(), reason)
+        }
+        const message = readMessage(fields)
+        const id = self.blockFrame.id
+        const isLast = self.blockFrame.isLast()
+        const found = self.lift(id) else {
+            return self.takeNew(id, message, isLast)
+        }
+        var lane = found
+        self.enter(&lane, message, isLast)
+        self.lower($lane)
+        .None
+    }
+
+    // Takes headers on a stream that is there.
+    fn enter(&self, &lane lane, message message, isLast bool) void {
+        if lane.isMuted return
+        if lane.isReceiveOver {
+            self.refuse(&lane, alreadyClosed(), "it goes on after its end")
+            return
+        }
+        if !self.rules.isServer && !lane.hasHead {
+            self.enterAnswer(&lane, message, isLast)
+            return
+        }
+        if !isLast || !message.isTrailer() {
+            self.refuse(&lane, wrongProtocol(), "the last headers are wrong")
+            return
+        }
+        self.end(&lane, message.headers)
+    }
+
+    fn enterAnswer(&self, &lane lane, message message, isLast bool) void {
+        const status = message.status
+        const isEarly = status < 200
+        const isOdd = status == 101 || (isEarly && isLast)
+        if !message.isAnswer() || isOdd {
+            self.refuse(&lane, wrongProtocol(), "the headers are wrong")
+            return
+        }
+        // The server only says that the answer will come.
+        if isEarly return
+        const isBare = lane.isHeadOnly || status == 204 || status == 304
+        lane.left = message.size
+        if isBare {
+            lane.left = 0
+        }
+        lane.hasHead = true
+        lane.head = .Some(
+            Head { Status = status Headers = message.headers.Copy() }
+        )
+        if isLast {
+            self.end(&lane, fetch.NewHeaders())
+        }
+    }
+
+    // Takes headers of a stream that is not there.
+    fn takeNew(&self, id u64, message message, isLast bool) Option<fault> {
+        if self.isMuted(id) return .None
+        if !self.rules.isServer return self.takeLate(id)
+        if id <= self.lastId {
+            return wrong(alreadyClosed(), "a stream comes again")
+        }
+        if self.isLeaving {
+            // The client knows that this one was not taken.
+            self.mute(id)
+            return .None
+        }
+        self.lastId = id
+        if !message.isRequest() || (isLast && message.size > 0) {
+            putReset(&self.out, id, wrongProtocol())
+            self.mute(id)
+            return self.annoy()
+        }
+        // Streams that the client has ended count as long as a task works on
+        // them, so that nobody can start work without end.
+        const held = u64.From(self.seats.Len())
+        if self.open >= self.rules.streams || held >= self.rules.streams * 2 {
+            putReset(&self.out, id, refusedStream())
+            self.mute(id)
+            return self.annoy()
+        }
+        self.welcome(id, message, isLast)
+        .None
+    }
+
+    fn takeWindow(&self, frame frame, data octets.Octets) Option<fault> {
+        if data.Len() != 4 {
+            return wrong(wrongSize(), "a window has a wrong size")
+        }
+        const more = octets.Signed(number31(data, 0))
+        if frame.id == 0 {
+            if more == 0 {
+                return wrong(wrongProtocol(), "a window grows by nothing")
+            }
+            self.sendWindow += more
+            if self.sendWindow <= mostWindow() return .None
+            return wrong(wrongFlow(), "the window is too large")
+        }
+        if self.isIdle(frame.id) {
+            return wrong(wrongProtocol(), "a window came without headers")
+        }
+        const found = self.lift(frame.id) else {
+            return .None
+        }
+        var lane = found
+        self.widen(&lane, more)
+        self.lower($lane)
+        .None
+    }
+
+    fn widen(&self, &lane lane, more i64) void {
+        if lane.isOver() return
+        if more == 0 {
+            self.refuse(&lane, wrongProtocol(), "a window grows by nothing")
+            return
+        }
+        lane.sendWindow += more
+        if lane.sendWindow > mostWindow() {
+            self.refuse(&lane, wrongFlow(), "the window is too large")
+        }
+    }
+
+    fn takeReset(&self, frame frame, data octets.Octets) Option<fault> {
+        if data.Len() != 4 {
+            return wrong(wrongSize(), "a reset has a wrong size")
+        }
+        if self.isIdle(frame.id) {
+            return wrong(wrongProtocol(), "a reset came without headers")
+        }
+        const code = data.Big(0, 4)
+        const found = self.lift(frame.id) else {
+            return self.annoy()
+        }
+        var lane = found
+        if code == refusedStream() {
+            self.cut(&lane, .Refused)
+        }
+        if code != refusedStream() {
+            self.cut(&lane, .Reset(code = code))
+        }
+        self.lower($lane)
+        self.annoy()
+    }
+
+    fn takePing(&self, frame frame, data octets.Octets) Option<fault> {
+        if data.Len() != 8 {
+            return wrong(wrongSize(), "a ping has a wrong size")
+        }
+        if frame.id != 0 {
+            return wrong(wrongProtocol(), "a ping came on a stream")
+        }
+        // Whatever comes tells that the other side is there.
+        if frame.has(1) return .None
+        putFrame(&self.out, 8, pingFrame(), 1, 0)
+        self.out.Add(data)
+        self.annoy()
+    }
+
+    fn takePriority(&self, frame frame, data octets.Octets) Option<fault> {
+        if frame.id == 0 {
+            return wrong(wrongProtocol(), "a priority came on no stream")
+        }
+        if data.Len() != 5 {
+            return wrong(wrongSize(), "a priority has a wrong size")
+        }
+        if number31(data, 0) == frame.id {
+            return wrong(wrongProtocol(), "a stream depends on itself")
+        }
+        // RFC 9113 has given them up.
+        self.annoy()
+    }
+
+    fn takeLeave(&self, frame frame, data octets.Octets) Option<fault> {
+        if data.Len() < 8 {
+            return wrong(wrongSize(), "a farewell has a wrong size")
+        }
+        if frame.id != 0 {
+            return wrong(wrongProtocol(), "a farewell came on a stream")
+        }
+        self.isLeft = true
+        if self.rules.isServer return .None
+        // The server has done nothing with those that came later.
+        self.cutFrom(number31(data, 0) + 1, .Refused)
+        .None
+    }
+
+    fn takeSettings(&self, frame frame, data octets.Octets) Option<fault> {
+        if frame.id != 0 {
+            return wrong(wrongProtocol(), "settings came on a stream")
+        }
+        const isOdd = data.Len() % 6 != 0
+        if isOdd || (frame.has(1) && !data.IsEmpty()) {
+            return wrong(wrongSize(), "settings have a wrong size")
+        }
+        if frame.has(1) return self.annoy()
+        var at usize = 0
+        while at < data.Len() {
+            const fault = self.set(data.Big(at, 2), data.Big(at + 2, 4))
+            if fault.IsSome() return fault
+            at += 6
+        }
+        if !self.isGreeted {
+            self.isGreeted = true
+        }
+        putFrame(&self.out, 0, settingsFrame(), 1, 0)
+        self.annoy()
+    }
+
+    fn set(&self, name u64, value u64) Option<fault> {
+        if name == 1 {
+            // Larger tables cost memory and gain little.
+            const size u64 = value if value < 4096 else 4096
+            self.encoder.Resize(usize.From(size))
+        }
+        if name == 2 && value > 1 {
+            return wrong(wrongProtocol(), "a setting is wrong")
+        }
+        if name == 3 {
+            self.streams = value
+        }
+        if name == 4 return self.setWindow(value)
+        if name == 5 return self.setFrameSize(value)
+        .None
+    }
+
+    fn setFrameSize(&self, value u64) Option<fault> {
+        if value < 16384 || value > 16777215 {
+            return wrong(wrongProtocol(), "the size for frames is wrong")
+        }
+        // Small frames let the streams take turns.
+        self.frameSize = 65536
+        if value < 65536 {
+            self.frameSize = usize.From(value)
+        }
+        .None
+    }
+
+    fn setWindow(&self, value u64) Option<fault> {
+        const next = octets.Signed(value)
+        if next > mostWindow() {
+            return wrong(wrongFlow(), "the window is too large")
+        }
+        const change = next - self.window
+        self.window = next
+        var ids = vec.New<u64>()
+        self.seats.Each(fn(at usize, one seat) void capture(&ids) {
+            ids.Push(one.id)
+        })
+        var isFine = true
+        ids.Each(
+            fn(at usize, id u64) void capture(&self, &isFine, change) {
+                const found = self.lift(id) else {
+                    return
+                }
+                var lane = found
+                lane.sendWindow += change
+                isFine = isFine && lane.sendWindow <= mostWindow()
+                self.lower($lane)
+            }
+        )
+        if isFine return .None
+        wrong(wrongFlow(), "the window is too large")
+    }
+}

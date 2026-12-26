@@ -1,0 +1,172 @@
+package http2
+
+import hpack
+import octets
+import vec
+
+// What a task wants to send on a stream.
+struct post {
+    id u64
+    // Holds the first lines, when they have not been sent.
+    head vec.Vec<hpack.Field>
+    data octets.Octets
+    isEnd bool
+    trailers vec.Vec<hpack.Field>
+}
+
+struct errand {
+    post post
+    // Hears when all is on its way.
+    reply Sender<verdict>
+}
+
+struct verdict {
+    result Result<void, Error>
+}
+
+// What comes to a connection from the tasks that use it.
+enum order {
+    // Asks for the next piece, as the last one was taken.
+    more(id u64)
+    // Sends something.
+    post(errand errand)
+    // Ends a stream before all was sent.
+    quit(id u64)
+    // Says that nobody uses the stream any more.
+    free(id u64)
+}
+
+// One exchange on a connection, which RFC 9113 calls a stream.
+struct lane {
+    id u64
+    // Counts the bytes that may still be sent, and those that may still come.
+    sendWindow i64
+    receiveWindow i64
+    // Holds what waits to be sent, from `at` on.
+    body octets.Octets
+    at usize
+    isEnding bool
+    trailers vec.Vec<hpack.Field>
+    replies vec.Vec<Sender<verdict>>
+    // Tells that the stream is among those that have something to send.
+    isBusy bool
+    // Holds what has come and nobody has taken yet.
+    head Option<Head>
+    data octets.Octets
+    ending Option<Part>
+    parts Sender<Part>
+    isAsked bool
+    // Counts the bytes that were handed out last, and those that were taken
+    // since the other side has heard of it.
+    given usize
+    owed usize
+    // Counts the bytes that must still come, or is -1 when nobody knows.
+    left i64
+    hasHead bool
+    isHeadOnly bool
+    isSendOver bool
+    isReceiveOver bool
+    // Tells that this side has ended it, so that whatever still comes was sent
+    // before the other side knew.
+    isMuted bool
+    // Tells that it counts as open.
+    isCounted bool
+    // Tells that no task uses it any more.
+    isFree bool
+    watching Option<Task<void>>
+}
+
+// What a new stream starts with.
+struct birth {
+    id u64
+    sendWindow i64
+    receiveWindow i64
+    parts Sender<Part>
+    watching Task<void>
+}
+
+fn newLane($birth birth) own lane {
+    const birth { id sendWindow receiveWindow parts watching } = birth
+    own lane {
+        id = id
+        sendWindow = sendWindow
+        receiveWindow = receiveWindow
+        body = octets.New()
+        at = 0
+        isEnding = false
+        trailers = vec.New<hpack.Field>()
+        replies = vec.New<Sender<verdict>>()
+        isBusy = false
+        head = .None
+        data = octets.New()
+        ending = .None
+        parts = parts
+        isAsked = false
+        given = 0
+        owed = 0
+        left = -1
+        hasHead = false
+        isHeadOnly = false
+        isSendOver = false
+        isReceiveOver = false
+        isMuted = false
+        isCounted = true
+        isFree = false
+        watching = .Some(watching)
+    }
+}
+
+methods lane {
+    fn isOver(self) bool {
+        self.isSendOver && self.isReceiveOver
+    }
+
+    // Tells whether there is something to send that the stream allows.
+    fn isReady(self) bool {
+        if self.isSendOver return false
+        if self.at < self.body.Len() return self.sendWindow > 0
+        self.isEnding
+    }
+
+    // Returns the next piece for the task that asked, if there is one.
+    fn next(&self) Option<Part> {
+        if !self.isAsked return .None
+        const first = replace self.head with .None
+        match first {
+            Some(head): {
+                self.isAsked = false
+                return .Some(.Head(head = head))
+            }
+            None: {}
+        }
+        if !self.data.IsEmpty() {
+            const data = replace self.data with octets.New()
+            self.isAsked = false
+            self.given = data.Len()
+            return .Some(.Data(data = data))
+        }
+        const last = replace self.ending with .None
+        if last.IsSome() {
+            self.isAsked = false
+        }
+        last
+    }
+
+    // Takes all bytes that nobody will take, and counts them.
+    fn drain(&self) usize {
+        const out = self.data.Len() + self.given + self.owed
+        self.data = octets.New()
+        self.given = 0
+        self.owed = 0
+        out
+    }
+
+    // Counts bytes of the body. Gives false when there are too many.
+    fn count(&self, size usize) bool {
+        if self.left < 0 return true
+        const more = octets.Signed(u64.From(size))
+        if more > self.left return false
+        self.left -= more
+        true
+    }
+}

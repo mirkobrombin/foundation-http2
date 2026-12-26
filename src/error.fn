@@ -1,0 +1,108 @@
+package http2
+
+import fetch
+import std.format
+import std.text
+import stream
+
+// Tells why there is no answer, or why something could not be sent.
+enum Error {
+    // The request cannot be sent as it is, for the reason given.
+    Invalid(reason String)
+    // The connection failed.
+    Network(error stream.Error)
+    // The other side does not speak HTTP/2 as it should, for the reason given.
+    Damaged(reason String)
+    // The other side ended this exchange. The number is one of RFC 9113, such
+    // as 8 when it is not needed any more.
+    Reset(code u64)
+    // The server has done nothing with the request, so it can be sent again.
+    Refused
+    // The body is larger than allowed.
+    TooLarge
+    // The client, the server or the exchange is over.
+    Gone
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Invalid(reason): "the request is wrong: " + reason
+        Network(error): stream.Reason(error)
+        Damaged(reason): "the other side is wrong: " + reason
+        Reset(code): "the other side ended it: " + codeName(code)
+        Refused: "the server is too busy"
+        TooLarge: "the body is too large"
+        Gone: "it is over"
+    }
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Invalid(reason): .Invalid(reason = text.Copy(reason))
+        Network(error): .Network(error = stream.CopyError(error))
+        Damaged(reason): .Damaged(reason = text.Copy(reason))
+        Reset(code): .Reset(code = code)
+        Refused: .Refused
+        TooLarge: .TooLarge
+        Gone: .Gone
+    }
+}
+
+fn invalid(error fetch.Error) Error {
+    match error {
+        Invalid(reason): .Invalid(reason = text.Copy(reason))
+        _: .Invalid(reason = fetch.Reason(error))
+    }
+}
+
+// The numbers of RFC 9113 that are used here.
+fn noFault() u64 {
+    0
+}
+
+fn wrongProtocol() u64 {
+    1
+}
+
+fn innerFault() u64 {
+    2
+}
+
+fn wrongFlow() u64 {
+    3
+}
+
+fn alreadyClosed() u64 {
+    5
+}
+
+fn wrongSize() u64 {
+    6
+}
+
+fn refusedStream() u64 {
+    7
+}
+
+fn cancelled() u64 {
+    8
+}
+
+fn wrongHeaders() u64 {
+    9
+}
+
+fn tooMuch() u64 {
+    11
+}
+
+fn codeName(code u64) String {
+    if code == 0 return "there was no fault"
+    if code == 1 return "wrong protocol"
+    if code == 2 return "a fault there"
+    if code == 7 return "refused"
+    if code == 8 return "cancelled"
+    if code == 11 return "too much at once"
+    "code " + format.U64(code)
+}

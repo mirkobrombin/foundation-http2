@@ -1,0 +1,244 @@
+package http2
+
+import fetch
+import hpack
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// A request that a client has sent to a server.
+@concurrent.Transferable()
+struct Call {
+    // Holds the method, such as `GET`.
+    Method String
+    // Holds the path and the query, such as `/a?b=c`.
+    Path String
+    // Holds the name of the server as the client knows it.
+    Host String
+    // Holds the lines before the body.
+    Headers fetch.Headers
+    // Gives the body, piece by piece. The client is told to go on as they are
+    // taken.
+    Parts Receiver<Part>
+    // Holds the task that brings the body. Keep it as long as `Parts`.
+    Reading Task<void>
+    // Sends the answer.
+    Answer Answer
+}
+
+// The way back to a client. When it is dropped before all was sent, the client
+// is told that something went wrong here.
+@concurrent.Transferable()
+struct Answer {
+    id u64
+    orders Sender<order>
+    life Sender<bool>
+    isBare bool
+
+    // Sends the number that tells what came of it, such as 200, and the lines
+    // before the body. This comes first, and only once.
+    fn Head(
+        self,
+        status u64,
+        headers fetch.Headers
+    ) Task<Result<void, Error>> {
+        self.post(answerFields(status, headers, .None), octets.New(), false)
+    }
+
+    // Sends a piece of the body. The task ends when the client has room for
+    // it, so whoever waits for it does not fill the memory.
+    fn Data(self, $data octets.Octets) Task<Result<void, Error>> {
+        if self.isBare {
+            return self.post(vec.New<hpack.Field>(), octets.New(), false)
+        }
+        self.post(vec.New<hpack.Field>(), $data, false)
+    }
+
+    // Says that this was all.
+    fn End(self) Task<Result<void, Error>> {
+        self.post(vec.New<hpack.Field>(), octets.New(), true)
+    }
+
+    // Says that this was all, with some lines after the body.
+    fn EndWith(self, trailers fetch.Headers) Task<Result<void, Error>> {
+        const fields = trailerFields(trailers)
+        const post = post {
+            id = self.id
+            head = vec.New<hpack.Field>()
+            data = octets.New()
+            isEnd = true
+            trailers = fields
+        }
+        spawn deliver(self.orders.clone(), $post, self.life.clone())
+    }
+
+    // Sends a whole answer.
+    fn Send(
+        self,
+        status u64,
+        headers fetch.Headers,
+        $data octets.Octets
+    ) Task<Result<void, Error>> {
+        const size = u64.From(data.Len())
+        const fields = answerFields(status, headers, .Some(size))
+        if self.isBare return self.post($fields, octets.New(), true)
+        self.post($fields, $data, true)
+    }
+
+    fn post(
+        self,
+        $head vec.Vec<hpack.Field>,
+        $data octets.Octets,
+        isEnd bool
+    ) Task<Result<void, Error>> {
+        const post = post {
+            id = self.id
+            head = head
+            data = data
+            isEnd = isEnd
+            trailers = vec.New<hpack.Field>()
+        }
+        spawn deliver(self.orders.clone(), $post, self.life.clone())
+    }
+}
+
+// Sends something on a stream and waits until it is on its way.
+task deliver(
+    $orders Sender<order>,
+    $post post,
+    $life Sender<bool>
+) Result<void, Error> {
+    const Channel { sender receiver } = channel<verdict>(1)
+    const sent = orders.send(.post(errand = errand {
+        post = post
+        reply = sender
+    }))
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    discard life
+    const verdict = received else {
+        return .Err(.Gone)
+    }
+    const verdict { result } = verdict
+    result
+}
+
+// Brings what comes on a stream to whoever wants it, one piece after another.
+// Returns why it failed when nothing has been passed on yet.
+task pump(
+    id u64,
+    $orders Sender<order>,
+    $events Receiver<Part>,
+    $parts Sender<Part>,
+    $life Sender<bool>
+) Option<Error> {
+    var isFirst = true
+    while true {
+        const asked = orders.send(.more(id = id))
+        asked else {
+            return .Some(.Gone)
+        }
+        const received = events.receive()
+        const part = received else {
+            return .Some(.Gone)
+        }
+        if isFirst {
+            const reason = reasonOf(part)
+            if reason.IsSome() return reason
+        }
+        isFirst = false
+        const isLast = isLastPart(part)
+        const sent = parts.send(part)
+        sent else {
+            // Nobody wants the rest.
+            break
+        }
+        if isLast {
+            break
+        }
+    }
+    discard life
+    .None
+}
+
+fn reasonOf(part Part) Option<Error> {
+    match part {
+        Failed(error): .Some(copyError(error))
+        _: .None
+    }
+}
+
+// Brings the body of a request.
+task bring(
+    id u64,
+    $orders Sender<order>,
+    $events Receiver<Part>,
+    $parts Sender<Part>,
+    $life Sender<bool>
+) void {
+    const pumping = spawn pump(id, $orders, $events, parts.clone(), $life)
+    const pumped = $pumping.wait()
+    match pumped {
+        Some(reason): {
+            // Whoever reads may be gone.
+            discard parts.send(.Failed(error = reason))
+        }
+        None: {}
+    }
+}
+
+methods desk {
+    // Makes a stream for a request of a client.
+    fn welcome(&self, id u64, message message, isLast bool) void {
+        const Channel { sender as brings receiver as events } =
+            channel<Part>(1)
+        const Channel { sender as gives receiver as Parts } = channel<Part>(1)
+        const Channel { sender as life receiver as ends } = channel<bool>(1)
+        var lane = newLane(birth {
+            id = id
+            sendWindow = self.window
+            receiveWindow = octets.Signed(u64.From(self.rules.window))
+            parts = brings
+            watching = spawn watch($ends, id, self.orders.clone())
+        })
+        lane.left = message.size
+        self.open += 1
+        self.seats.Push(seat { id = id lane = .None })
+        if isLast {
+            self.end(&lane, fetch.NewHeaders())
+        }
+        self.lower($lane)
+        const call = Call {
+            Method = text.Copy(message.method)
+            Path = text.Copy(message.path)
+            Host = hostOf(message)
+            Headers = message.headers.Copy()
+            Parts = Parts
+            Reading = spawn bring(
+                id,
+                self.orders.clone(),
+                $events,
+                $gives,
+                life.clone()
+            )
+            Answer = Answer {
+                id = id
+                orders = self.orders.clone()
+                life = life
+                isBare = message.method == "HEAD"
+            }
+        }
+        self.ready.Enqueue(.call(call = call))
+    }
+}
+
+fn hostOf(message message) String {
+    if message.host != "" return text.Copy(message.host)
+    const host = message.headers.At("host") else {
+        return ""
+    }
+    host
+}

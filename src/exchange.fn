@@ -1,0 +1,288 @@
+package http2
+
+import fetch
+import hpack
+import octets
+import std.text
+import vec
+
+// Sends a request and passes the answer on.
+task answer(
+    $handle Handle,
+    $request fetch.Request,
+    $parts Sender<Part>
+) void {
+    const fault = request.Fault()
+    match fault {
+        Some(reason): {
+            // Whoever asked may be gone.
+            discard parts.send(.Failed(error = invalid(reason)))
+            return
+        }
+        None: {}
+    }
+    const found = fetch.RouteOf(request.Address)
+    const route = found else reason {
+        // The same as above.
+        discard parts.send(.Failed(error = invalid(reason)))
+        return
+    }
+    const asking = spawn askAgain($handle, $request, $route, parts.clone())
+    const asked = $asking.wait()
+    match asked {
+        Some(reason): {
+            // The same as above.
+            discard parts.send(.Failed(error = reason))
+        }
+        None: {}
+    }
+}
+
+// Asks until the server has taken the request. Returns why it did not work
+// when nothing has been passed on.
+task askAgain(
+    $handle Handle,
+    $request fetch.Request,
+    $route fetch.Route,
+    $parts Sender<Part>
+) Option<Error> {
+    const isRepeatable = fetch.IsRepeatable(request.Method)
+    const asker = asker {
+        handle = handle
+        fields = requestFields(request, route, lengthOf(request.Body))
+        isHeadOnly = request.Method == "HEAD"
+        route = route
+    }
+    const fetch.Request { Method Address Headers Body Limit Links } = request
+    var body = Body
+    var tries u64 = 0
+    while true {
+        tries += 1
+        const spare = copyWhole(body)
+        const now = replace body with .Empty
+        const isWhole = spare.IsSome()
+        const asking = spawn ask(asker.copy(), $now, parts.clone())
+        const asked = $asking.wait()
+        const reason = asked else {
+            return .None
+        }
+        const mayRepeat = isRefused(reason) || (isRepeatable && isLost(reason))
+        if !isWhole || !mayRepeat || tries >= 4 return .Some(reason)
+        const again = spare else {
+            return .None
+        }
+        body = again
+    }
+    .None
+}
+
+// Tells whether the server has done nothing with a request.
+fn isRefused(error Error) bool {
+    match error {
+        Refused: true
+        _: false
+    }
+}
+
+// Tells whether the connection has ended.
+fn isLost(error Error) bool {
+    match error {
+        Network(reason): {
+            match reason {
+                Closed: true
+                Io: true
+                _: false
+            }
+        }
+        Gone: true
+        _: false
+    }
+}
+
+fn lengthOf(body fetch.Body) Option<u64> {
+    match body {
+        Whole(data): .Some(u64.From(data.Len()))
+        Pieces(source): source.Size
+        Empty: .None
+    }
+}
+
+// Copies a body that is not in pieces.
+fn copyWhole(body fetch.Body) Option<fetch.Body> {
+    match body {
+        Whole(data): .Some(.Whole(data = data.Copy()))
+        Pieces(source): .None
+        Empty: .Some(.Empty)
+    }
+}
+
+// All that is needed to ask, apart from the body.
+struct asker {
+    handle Handle
+    fields vec.Vec<hpack.Field>
+    isHeadOnly bool
+    route fetch.Route
+
+    fn copy(self) asker {
+        var fields = vec.New<hpack.Field>()
+        self.fields.Each(
+            fn(at usize, one hpack.Field) void capture(&fields) {
+                fields.Push(one.Copy())
+            }
+        )
+        asker {
+            handle = self.handle.Clone()
+            fields = fields
+            isHeadOnly = self.isHeadOnly
+            route = fetch.Route {
+                Host = text.Copy(self.route.Host)
+                Port = self.route.Port
+                IsSecure = self.route.IsSecure
+                Name = text.Copy(self.route.Name)
+                Path = text.Copy(self.route.Path)
+            }
+        }
+    }
+}
+
+// Asks once.
+task ask(
+    $asker asker,
+    $body fetch.Body,
+    $parts Sender<Part>
+) Option<Error> {
+    const asker { handle fields isHeadOnly route } = asker
+    const Channel { sender as wayIn receiver as wayOut } =
+        channel<Sender<begin>>(1)
+    const wants = handle.wants.clone()
+    const asked = wants.send(want { route = route reply = wayIn })
+    asked else {
+        return .Some(.Gone)
+    }
+    const found = wayOut.receive()
+    const line = found else {
+        return .Some(.Gone)
+    }
+    const Channel { sender as brings receiver as events } = channel<Part>(1)
+    const Channel { sender as life receiver as ends } = channel<bool>(1)
+    const Channel { sender as gives receiver as tickets } =
+        channel<ticket>(1)
+    const outgoing = outgoingOf($body)
+    const outgoing { data source } = outgoing
+    const begin = begin {
+        fields = fields
+        data = data
+        isEnd = source.IsNone()
+        isHeadOnly = isHeadOnly
+        parts = brings
+        life = ends
+        ticket = gives
+    }
+    const begun = line.send(begin)
+    begun else {
+        return .Some(.Gone)
+    }
+    discard line
+    const given = tickets.receive()
+    const ticket = given else {
+        const failing = spawn whyNot($events)
+        const failed = $failing.wait()
+        return .Some(failed)
+    }
+    const ticket { id orders } = ticket
+    const Channel { sender as going receiver as stops } = channel<bool>(1)
+    const feeding = spawn feed($source, id, orders.clone(), $stops)
+    const pumping = spawn pump(id, $orders, $events, $parts, $life)
+    const pumped = $pumping.wait()
+    discard going
+    $feeding.wait()
+    pumped
+}
+
+// Tells why a request did not start. When nobody says so, its connection has
+// ended before.
+task whyNot($events Receiver<Part>) Error {
+    const received = events.receive()
+    const part = received else {
+        return .Refused
+    }
+    const reason = reasonOf(part) else {
+        return .Refused
+    }
+    reason
+}
+
+struct outgoing {
+    data octets.Octets
+    source Option<Receiver<fetch.Feed>>
+}
+
+fn outgoingOf($body fetch.Body) outgoing {
+    match body {
+        Whole(data): outgoing { data = data source = .None }
+        Pieces(source): {
+            const fetch.Source { Feed Size } = source
+            outgoing { data = octets.New() source = .Some(Feed) }
+        }
+        Empty: outgoing { data = octets.New() source = .None }
+    }
+}
+
+// Sends the pieces of a body as they come, until there is no more or nobody
+// wants them.
+task feed(
+    $source Option<Receiver<fetch.Feed>>,
+    id u64,
+    $orders Sender<order>,
+    $stops Receiver<bool>
+) void {
+    const feed = source else {
+        return
+    }
+    const Channel { sender as life receiver as ends } = channel<bool>(1)
+    while true {
+        var next Option<fetch.Feed> = .None
+        select {
+            const piece = feed.receive(): {
+                next = .Some(piece)
+            }
+            const stop = stops.receive(): {}
+            else error: {}
+        }
+        const piece = next else {
+            // The server must not take a part for the whole.
+            discard orders.send(.quit(id = id))
+            break
+        }
+        const post = postOf(id, $piece)
+        const isEnd = post.isEnd
+        const sending = spawn deliver(orders.clone(), $post, life.clone())
+        const sent = $sending.wait()
+        if isEnd {
+            break
+        }
+        sent else {
+            break
+        }
+    }
+    discard ends
+}
+
+fn postOf(id u64, $feed fetch.Feed) post {
+    var out = post {
+        id = id
+        head = vec.New<hpack.Field>()
+        data = octets.New()
+        isEnd = false
+        trailers = vec.New<hpack.Field>()
+    }
+    match feed {
+        Data(data): {
+            out.data = data
+        }
+        End: {
+            out.isEnd = true
+        }
+    }
+    out
+}

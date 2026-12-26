@@ -1,0 +1,414 @@
+package http2
+
+import hpack
+import octets
+import std.collections
+import std.text
+import vec
+
+// How a connection behaves.
+struct rules {
+    isServer bool
+    // Counts the bytes of a stream that may come before they are taken.
+    window usize
+    // Counts the bytes of all streams together.
+    lineWindow usize
+    // Counts the streams that the other side may have open.
+    streams u64
+    // Counts the bytes that headers may have.
+    headers usize
+}
+
+// A request on its way to a connection.
+struct begin {
+    fields vec.Vec<hpack.Field>
+    data octets.Octets
+    isEnd bool
+    // Tells that the answer has no body, whatever its headers say.
+    isHeadOnly bool
+    parts Sender<Part>
+    life Receiver<bool>
+    ticket Sender<ticket>
+}
+
+// What a task gets for its request.
+struct ticket {
+    id u64
+    orders Sender<order>
+}
+
+// Something for a task that waits.
+enum delivery {
+    part(gift gift)
+    verdict(sentence sentence)
+    ticket(pass pass)
+    call(call Call)
+    // Holds a task that is about to end.
+    rest(watching Task<void>)
+}
+
+struct gift {
+    to Sender<Part>
+    part Part
+}
+
+struct sentence {
+    to Sender<verdict>
+    verdict verdict
+}
+
+struct pass {
+    to Sender<ticket>
+    ticket ticket
+}
+
+// A place for a stream. It is empty while something works on the stream.
+struct seat {
+    id u64
+    lane Option<own lane>
+}
+
+// All that is known about a connection. It never waits and never touches the
+// network: `take` gets what has come, `out` holds what is to be sent, and
+// `ready` what is for the tasks.
+struct desk {
+    rules rules
+    orders Sender<order>
+    encoder hpack.Encoder
+    decoder hpack.Decoder
+    out octets.Octets
+    ready own collections.Queue<delivery>
+    // Holds the streams, the oldest one first.
+    seats vec.Vec<seat>
+    busy own collections.Queue<u64>
+    waiting own collections.Queue<begin>
+    // Holds what the other side allows.
+    frameSize usize
+    window i64
+    streams u64
+    sendWindow i64
+    receiveWindow i64
+    owed usize
+    open u64
+    // Holds the number of the next stream of this side, and of the last one of
+    // the other side.
+    nextId u64
+    lastId u64
+    // Holds the start of a block of headers.
+    block octets.Octets
+    blockFrame frame
+    isBlock bool
+    // Holds streams that this side has ended lately.
+    muted vec.Vec<u64>
+    isGreeted bool
+    isLeaving bool
+    isLeft bool
+    // Tells that more could be sent right after what is in `out`.
+    isFlowing bool
+    // Counts what costs the other side little and this one much.
+    noise u64
+}
+
+fn newDesk($rules rules, $orders Sender<order>) desk {
+    desk {
+        orders = orders
+        encoder = hpack.NewEncoder()
+        decoder = hpack.NewDecoder(4096)
+        out = octets.New()
+        ready = collections.NewQueue<delivery>()
+        seats = vec.New<seat>()
+        busy = collections.NewQueue<u64>()
+        waiting = collections.NewQueue<begin>()
+        frameSize = frameLimit()
+        window = 65535
+        streams = 100
+        sendWindow = 65535
+        receiveWindow = octets.Signed(u64.From(rules.lineWindow))
+        owed = 0
+        open = 0
+        nextId = 1
+        lastId = 0
+        block = octets.New()
+        blockFrame = frame { kind = 0 flags = 0 id = 0 }
+        isBlock = false
+        muted = vec.New<u64>()
+        isGreeted = false
+        isLeaving = false
+        isLeft = false
+        isFlowing = false
+        noise = 0
+        rules = rules
+    }
+}
+
+methods desk {
+    // Writes what each side says first.
+    fn greet(&self) void {
+        const window = u64.From(self.rules.window)
+        const headers = u64.From(self.rules.headers)
+        if !self.rules.isServer {
+            self.out.Add(preface())
+        }
+        putFrame(&self.out, 18, settingsFrame(), 0, 0)
+        if self.rules.isServer {
+            const streams = self.rules.streams
+            putSetting(&self.out, 3, streams)
+        }
+        if !self.rules.isServer {
+            // Nobody may send answers that were not asked for.
+            putSetting(&self.out, 2, 0)
+        }
+        putSetting(&self.out, 4, window)
+        putSetting(&self.out, 6, headers)
+        const more = self.rules.lineWindow - 65535
+        putWindow(&self.out, 0, more)
+    }
+
+    // Finds the place of a stream.
+    fn placeOf(self, id u64) Option<usize> {
+        var low usize = 0
+        var high = self.seats.Len()
+        while low < high {
+            const middle = (low + high) / 2
+            if self.idAt(middle) < id {
+                low = middle + 1
+            }
+            if self.idAt(middle) >= id {
+                high = middle
+            }
+        }
+        if low < self.seats.Len() && self.idAt(low) == id return .Some(low)
+        .None
+    }
+
+    fn idAt(self, at usize) u64 {
+        var out u64 = 0
+        discard self.seats.Visit(at, fn(one seat) void capture(&out) {
+            out = one.id
+        })
+        out
+    }
+
+    // Takes a stream out of its place to work on it.
+    fn lift(&self, id u64) Option<own lane> {
+        const at = self.placeOf(id) else {
+            return .None
+        }
+        var out Option<own lane> = .None
+        discard self.seats.Edit(at, fn(&one seat) void capture(&out) {
+            out = replace one.lane with .None
+        })
+        out
+    }
+
+    // Puts a stream back, or lets it go when it is over for both sides and for
+    // the tasks here.
+    fn lower(&self, $lane own lane) void {
+        var one = lane
+        const id = one.id
+        if one.isOver() && one.isCounted {
+            one.isCounted = false
+            self.open -= 1
+        }
+        const part = one.next()
+        match part {
+            Some(some): {
+                const gift = gift { to = one.parts.clone() part = some }
+                self.ready.Enqueue(.part(gift = gift))
+            }
+            None: {}
+        }
+        if one.isReady() && !one.isBusy {
+            one.isBusy = true
+            self.busy.Enqueue(id)
+        }
+        const place = self.placeOf(id) else {
+            return
+        }
+        if one.isOver() && one.isFree {
+            if one.isMuted {
+                self.mute(id)
+            }
+            // Its lane was taken out before, so nothing is lost.
+            discard self.seats.Remove(place)
+            const last = replace one.watching with .None
+            const watching = last else {
+                return
+            }
+            self.ready.Enqueue(.rest(watching = watching))
+            return
+        }
+        // The place was empty, so nothing is lost.
+        discard self.seats.Put(place, seat { id = id lane = .Some(one) })
+    }
+
+    fn mute(&self, id u64) void {
+        self.muted.Push(id)
+        if self.muted.Len() > 256 {
+            // Whatever was on its way has come by now.
+            discard self.muted.Remove(0)
+        }
+    }
+
+    fn isMuted(self, id u64) bool {
+        var out = false
+        self.muted.Each(fn(at usize, one u64) void capture(&out, id) {
+            out = out || one == id
+        })
+        out
+    }
+
+    // Tells the other side that bytes were taken, when these are many.
+    fn credit(&self, count usize) void {
+        self.owed += count
+        if self.owed * 2 < self.rules.lineWindow return
+        const owed = replace self.owed with 0
+        putWindow(&self.out, 0, owed)
+        self.receiveWindow += octets.Signed(u64.From(owed))
+    }
+
+    fn creditLane(&self, &lane lane, count usize) void {
+        self.credit(count)
+        if lane.isReceiveOver return
+        lane.owed += count
+        if lane.owed * 2 < self.rules.window return
+        const owed = replace lane.owed with 0
+        putWindow(&self.out, lane.id, owed)
+        lane.receiveWindow += octets.Signed(u64.From(owed))
+    }
+
+    // Ends a stream for both sides here.
+    fn cut(&self, &lane lane, reason Error) void {
+        lane.isSendOver = true
+        lane.body = octets.New()
+        lane.at = 0
+        self.answer(&lane, reason)
+        if lane.isReceiveOver return
+        lane.isReceiveOver = true
+        const unread = lane.data.Len()
+        lane.data = octets.New()
+        lane.owed = 0
+        lane.head = .None
+        lane.ending = .Some(.Failed(error = copyError(reason)))
+        self.credit(unread)
+    }
+
+    // Tells all who wait to send that it did not work.
+    fn answer(&self, &lane lane, reason Error) void {
+        const replies = replace lane.replies with vec.New<Sender<verdict>>()
+        replies.Each(
+            fn(at usize, one Sender<verdict>) void capture(&self, reason) {
+                self.tell(one.clone(), .Err(copyError(reason)))
+            }
+        )
+    }
+
+    fn tell(&self, $to Sender<verdict>, $result Result<void, Error>) void {
+        const verdict = verdict { result = result }
+        self.ready.Enqueue(
+            .verdict(sentence = sentence { to = to verdict = verdict })
+        )
+    }
+
+    // Ends a stream here and at the other side.
+    fn reset(&self, &lane lane, code u64, reason Error) void {
+        lane.isMuted = true
+        self.cut(&lane, reason)
+        putReset(&self.out, lane.id, code)
+    }
+
+    // Ends a stream because the other side did something wrong on it.
+    fn refuse(&self, &lane lane, code u64, words String) void {
+        self.reset(&lane, code, .Damaged(reason = text.Copy(words)))
+    }
+
+    // Ends all streams from a number on.
+    fn cutFrom(&self, first u64, reason Error) void {
+        var ids = vec.New<u64>()
+        self.seats.Each(fn(at usize, one seat) void capture(&ids, first) {
+            if one.id >= first {
+                ids.Push(one.id)
+            }
+        })
+        ids.Each(fn(at usize, id u64) void capture(&self, reason) {
+            const found = self.lift(id) else {
+                return
+            }
+            var lane = found
+            self.cut(&lane, reason)
+            self.lower($lane)
+        })
+    }
+
+    // Does what a task wants.
+    fn obey(&self, $order order) void {
+        match order {
+            more(id): self.giveMore(id)
+            post(errand): self.post($errand)
+            quit(id): self.quit(id)
+            free(id): self.free(id)
+        }
+    }
+
+    fn giveMore(&self, id u64) void {
+        const found = self.lift(id) else {
+            return
+        }
+        var lane = found
+        const taken = replace lane.given with 0
+        self.creditLane(&lane, taken)
+        lane.isAsked = true
+        self.lower($lane)
+    }
+
+    fn quit(&self, id u64) void {
+        const found = self.lift(id) else {
+            return
+        }
+        var lane = found
+        if !lane.isSendOver {
+            self.reset(&lane, cancelled(), .Gone)
+        }
+        self.lower($lane)
+    }
+
+    // Tells why a stream ends that nobody uses any more. An answer that is not
+    // finished tells of a fault here. When it is, the rest of the request does
+    // not matter.
+    fn partingCode(self, lane lane) u64 {
+        if !self.rules.isServer return cancelled()
+        if lane.isSendOver return noFault()
+        innerFault()
+    }
+
+    fn free(&self, id u64) void {
+        const found = self.lift(id) else {
+            return
+        }
+        var lane = found
+        lane.isFree = true
+        if !lane.isOver() {
+            const code = self.partingCode(lane)
+            self.reset(&lane, code, .Gone)
+        }
+        // What was told to the other side already is not owed any more.
+        lane.owed = 0
+        const unread = lane.drain()
+        self.credit(unread)
+        self.lower($lane)
+    }
+
+    // Tells the other side that no new streams are taken.
+    fn leave(&self) void {
+        if self.isLeaving return
+        self.isLeaving = true
+        const last = self.lastId
+        putLeave(&self.out, last, noFault(), "")
+    }
+
+    // Tells whether the connection has nothing to do any more.
+    fn isDone(self) bool {
+        if !self.isLeaving && !self.isLeft return false
+        self.open == 0 && self.out.IsEmpty() && self.waiting.IsEmpty()
+    }
+}

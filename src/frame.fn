@@ -1,0 +1,151 @@
+package http2
+
+import octets
+import std.text
+
+// The numbers of the frames.
+fn dataFrame() u64 {
+    0
+}
+
+fn headersFrame() u64 {
+    1
+}
+
+fn resetFrame() u64 {
+    3
+}
+
+fn settingsFrame() u64 {
+    4
+}
+
+fn pingFrame() u64 {
+    6
+}
+
+fn leaveFrame() u64 {
+    7
+}
+
+fn windowFrame() u64 {
+    8
+}
+
+fn moreFrame() u64 {
+    9
+}
+
+// The largest window that there can be.
+fn mostWindow() i64 {
+    2147483647
+}
+
+// The largest frame that this side takes, which is what all must take.
+fn frameLimit() usize {
+    16384
+}
+
+// What a client sends before anything else.
+fn preface() octets.Octets {
+    octets.FromText("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+}
+
+// The start of a frame.
+struct frame {
+    kind u64
+    flags u64
+    id u64
+
+    fn has(self, flag u64) bool {
+        (self.flags & flag) != 0
+    }
+
+    // Tells that nothing comes after it on its stream.
+    fn isLast(self) bool {
+        self.has(1)
+    }
+}
+
+// Tells what a side has done wrong, so that the connection must end.
+struct fault {
+    code u64
+    words String
+}
+
+fn wrong(code u64, words String) Option<fault> {
+    .Some(fault { code = code words = text.Copy(words) })
+}
+
+fn putFrame(
+    &out octets.Octets,
+    size usize,
+    kind u64,
+    flags u64,
+    id u64
+) void {
+    out.PushBig(u64.From(size), 3)
+    out.Push(kind)
+    out.Push(flags)
+    out.PushBig(id, 4)
+}
+
+fn putReset(&out octets.Octets, id u64, code u64) void {
+    putFrame(&out, 4, resetFrame(), 0, id)
+    out.PushBig(code, 4)
+}
+
+fn putWindow(&out octets.Octets, id u64, more usize) void {
+    putFrame(&out, 4, windowFrame(), 0, id)
+    out.PushBig(u64.From(more), 4)
+}
+
+fn putSetting(&out octets.Octets, name u64, value u64) void {
+    out.PushBig(name, 2)
+    out.PushBig(value, 4)
+}
+
+fn putLeave(&out octets.Octets, last u64, code u64, words String) void {
+    const reason = octets.FromText(words)
+    putFrame(&out, 8 + reason.Len(), leaveFrame(), 0, 0)
+    out.PushBig(last, 4)
+    out.PushBig(code, 4)
+    out.Add(reason)
+}
+
+// Writes a block of headers in as many frames as it needs.
+fn putBlock(
+    &out octets.Octets,
+    id u64,
+    block octets.Octets,
+    most usize,
+    isEnd bool
+) void {
+    var kind = headersFrame()
+    var flags u64 = 1 if isEnd else 0
+    var at usize = 0
+    while block.Len() - at > most {
+        putFrame(&out, most, kind, flags, id)
+        out.AddPart(block, at, at + most)
+        at += most
+        kind = moreFrame()
+        flags = 0
+    }
+    putFrame(&out, block.Len() - at, kind, flags | 4, id)
+    out.AddPart(block, at, block.Len())
+}
+
+// Returns what is in a frame without its padding, or nothing when there is
+// more padding than frame.
+fn unpadded(frame frame, data octets.Octets) Option<octets.Octets> {
+    if !frame.has(8) return .Some(data.Copy())
+    if data.IsEmpty() return .None
+    const extra = usize.From(data.At(0))
+    if extra + 1 > data.Len() return .None
+    .Some(data.Part(1, data.Len() - extra))
+}
+
+// Reads a number below 2^31. The highest bit has no meaning.
+fn number31(data octets.Octets, at usize) u64 {
+    data.Big(at, 4) & 2147483647
+}

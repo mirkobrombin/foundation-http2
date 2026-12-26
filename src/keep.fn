@@ -1,0 +1,171 @@
+package http2
+
+import crew
+import fetch
+import std.concurrent
+import stream
+import vec
+
+// Asks for the way to a server.
+@concurrent.Transferable()
+struct want {
+    route fetch.Route
+    reply Sender<Sender<begin>>
+}
+
+// Keeps the ways to the servers until nobody can ask for them any more.
+task keep($config fetch.Config, $wants Receiver<want>) void {
+    var lines = vec.NewMap<Sender<begin>>()
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    while true {
+        const received = wants.receive()
+        const next = received else {
+            break
+        }
+        const want { route reply } = next
+        const key = route.Key()
+        var out Option<Sender<begin>> = .None
+        discard lines.Visit(key, fn(one Sender<begin>) void capture(&out) {
+            out = .Some(one.clone())
+        })
+        match out {
+            Some(way): {
+                // The task may have gone in the meantime.
+                discard reply.send(way)
+            }
+            None: {
+                const Channel { sender receiver } = channel<begin>(256)
+                discard lines.Set($key, sender.clone())
+                // The keeper is there as long as this task.
+                discard tasks.send(
+                    spawn serveLine(config.Copy(), $route, $receiver)
+                )
+                // The same as above.
+                discard reply.send(sender)
+            }
+        }
+    }
+    discard lines
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+// Connects whenever there is something to ask, until nobody can ask any more.
+task serveLine(
+    $config fetch.Config,
+    $route fetch.Route,
+    $asks Receiver<begin>
+) void {
+    const keeper = crew.Keep()
+    const tasks = keeper.Tasks.clone()
+    var inbox = asks
+    while true {
+        const received = inbox.receive()
+        const first = received else {
+            break
+        }
+        const target = route.Target(config, "h2")
+        const dialing = spawn dial($target, route.IsSecure)
+        const dialed = $dialing.wait()
+        const Channel { sender as back receiver as again } =
+            channel<Receiver<begin>>(1)
+        match dialed {
+            Err(reason): {
+                const failing = spawn failAll($first, $inbox, $reason)
+                const failed = $failing.wait()
+                // It keeps the other end, so there is room.
+                discard back.send(failed)
+            }
+            Ok(line): {
+                // The keeper is there as long as this task.
+                discard tasks.send(
+                    spawn speak(config.Copy(), $line, $first, $inbox, $back)
+                )
+            }
+        }
+        const returned = again.receive()
+        const next = returned else {
+            break
+        }
+        inbox = next
+    }
+    discard tasks
+    const ending = $keeper.Close()
+    $ending.wait()
+}
+
+task dial(
+    $target stream.Target,
+    isSecure bool
+) Result<own stream.Stream, Error> {
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(.Network(error = reason))
+    }
+    if isSecure && line.Protocol() != "h2" {
+        return .Err(.Damaged(reason = "the server speaks no HTTP/2"))
+    }
+    .Ok(line)
+}
+
+// Tells all who have asked so far that there is no connection.
+task failAll(
+    $first begin,
+    $asks Receiver<begin>,
+    $reason Error
+) Receiver<begin> {
+    var next Option<begin> = .Some(first)
+    while true {
+        const held = replace next with .None
+        const one = held else {
+            return asks
+        }
+        const begin {
+            fields
+            data
+            isEnd
+            isHeadOnly
+            parts
+            life
+            ticket
+        } = one
+        // The task may have gone in the meantime.
+        discard parts.send(.Failed(error = copyError(reason)))
+        select {
+            const more = asks.receive(): {
+                next = .Some(more)
+            }
+            timeout 0.nanoseconds: {}
+            else error: {}
+        }
+    }
+    asks
+}
+
+// Uses a connection for requests.
+task speak(
+    $config fetch.Config,
+    $line own stream.Stream,
+    $first begin,
+    $asks Receiver<begin>,
+    $back Sender<Receiver<begin>>
+) void {
+    const Channel { sender receiver } = channel<order>(4096)
+    // No server sends requests.
+    const Channel { sender as calls receiver as none } = channel<Call>(1)
+    var desk = newDesk(rulesFor(1048576), $sender)
+    desk.waiting.Enqueue($first)
+    const links = links {
+        asks = asks
+        orders = receiver
+        calls = calls
+        back = back
+    }
+    const timing = newClock(config.Patience, config.IdleTime)
+    const talking = spawn talk($line, $desk, $links, $timing)
+    $talking.wait()
+    discard none
+}
