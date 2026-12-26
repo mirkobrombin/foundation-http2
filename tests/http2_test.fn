@@ -6,6 +6,7 @@ import hpack
 import octets
 import std.format
 import std.fs
+import std.net
 import std.text
 import std.time
 import stream
@@ -146,7 +147,9 @@ task reply($call Call) void {
     headers.Add("X-Host", Host)
     const size = format.U64(u64.From(whole.Body.Len()))
     const data = octets.FromText(Method + " " + Path + " " + size)
-    const sending = Answer.Send(200, headers, $data)
+    const again = Answer.Clone()
+    discard Answer
+    const sending = again.Send(200, headers, $data)
     const sent = $sending.wait()
     sent else {
         return
@@ -508,4 +511,67 @@ test "a client that breaks the rules is told why and left" {
     expect(nothing.IsEmpty())
     const ending = $place.close()
     $ending.wait()
+}
+
+// Answers one request as a server that never ends a connection.
+task stay($listener own net.TcpListener) usize {
+    const accepting = spawn net.Accept($listener)
+    const outcome = $accepting.wait()
+    const net.AcceptOutcome { Listener Value } = outcome
+    const connection = Value else {
+        return 0
+    }
+    const over = stream.Over($connection, time.Seconds(5)) else {
+        return 0
+    }
+    // The client asks once it has heard the settings. The preface and what it
+    // says before its request take less than a hundred bytes.
+    const greeting = over.Write(bytesOf("000000040000000000"))
+    const greeted = $greeting.wait()
+    const open = greeted else {
+        return 0
+    }
+    const asking = open.Need(100)
+    const asked = $asking.wait()
+    const ready = asked else {
+        return 0
+    }
+    // An answer with the number 200 and nothing else.
+    const writing = ready.Write(bytesOf("00000101050000000188"))
+    const written = $writing.wait()
+    const line = written else {
+        return 0
+    }
+    var current = line
+    var heard usize = 0
+    while true {
+        const reading = current.More()
+        const read = $reading.wait()
+        const next = read else {
+            break
+        }
+        current = next
+        heard = current.Len()
+    }
+    heard
+}
+
+test "a client closes though the server does not" {
+    const listener = net.Listen("127.0.0.1", 0) else {
+        panic("cannot listen")
+    }
+    const port = listener.Port
+    const staying = spawn stay($listener)
+    const client = open()
+    const base = "http://127.0.0.1:" + format.U64(port)
+    const asking = client.Handle.Send(fetch.Get(base + "/"))
+    const asked = $asking.wait()
+    expect(wordsIn(asked) == "200 ")
+    const start = time.MonotonicNow().Nanoseconds()
+    const closing = $client.Close()
+    $closing.wait()
+    const gone = time.MonotonicNow().Nanoseconds() - start
+    expect(gone < 2000000000)
+    const heard = $staying.wait()
+    expect(heard > 0)
 }

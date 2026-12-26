@@ -91,6 +91,15 @@ methods desk {
             self.lower($lane)
             return
         }
+        if self.rules.isServer && lane.hasHead != head.IsEmpty() {
+            const words = "the head comes first, and only once"
+            self.tell($reply, .Err(.Invalid(reason = words)))
+            self.lower($lane)
+            return
+        }
+        if self.rules.isServer {
+            lane.hasHead = true
+        }
         const isBare = isEnd && data.IsEmpty() && trailers.IsEmpty()
         if !head.IsEmpty() {
             self.putHead(id, head, isBare)

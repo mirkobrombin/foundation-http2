@@ -274,7 +274,11 @@ task step($from own pulse, $calls Sender<Call>) own pulse {
     pulse.clock.rounds = 0
     const writing = spawn send($pulse)
     const written = $writing.wait()
-    written
+    var after = written
+    if after.desk.isDone() {
+        after.isOver = true
+    }
+    after
 }
 
 // Sends all that is to be sent.

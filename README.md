@@ -14,7 +14,8 @@ nobody has to hold them in memory.
 - `Listen` starts a server, with TLS or without. Its `Calls` give the requests
   of all clients, each with the `Parts` of its body.
 - `Answer` sends what comes back: `Send` all at once, or `Head`, `Data` and
-  `End`. `EndWith` adds headers after the body, as gRPC needs them.
+  `End`. `EndWith` adds headers after the body, as gRPC needs them. Tasks that
+  answer together each take a `Clone`.
 - `Gather` collects a whole body up to a limit.
 - `Close` lets both a client and a server finish what they have.
 

@@ -36,6 +36,18 @@ struct Answer {
     life Sender<bool>
     isBare bool
 
+    // Returns another way to the same client, for a task that answers too. The
+    // client is told that something went wrong when all of them are dropped too
+    // early.
+    fn Clone(self) Answer {
+        Answer {
+            id = self.id
+            orders = self.orders.clone()
+            life = self.life.clone()
+            isBare = self.isBare
+        }
+    }
+
     // Sends the number that tells what came of it, such as 200, and the lines
     // before the body. This comes first, and only once.
     fn Head(
