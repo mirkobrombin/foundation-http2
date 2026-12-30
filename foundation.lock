@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root http2 0.1.2
+root http2 0.1.3
 target linux
 package crew 0.1.2 sha256:68a786a12f40cc0a71abb15e54e963d89af84cc56302d8a29f0a368d6a9197ac registry foundation
 package fakeserver 0.1.1 sha256:2d61199ddc217e5f16325146b7ae3ef12f2ac5fe34f84c05acb0c94779c8a11b registry foundation

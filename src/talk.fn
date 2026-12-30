@@ -67,37 +67,6 @@ methods clock {
         self.heard = now()
         self.isPinged = false
     }
-
-    // Tells whether to send now, though more may come.
-    fn isFull(&self, desk desk) bool {
-        if desk.out.IsEmpty() {
-            self.rounds = 0
-            return false
-        }
-        self.rounds += 1
-        self.rounds > 16 || desk.out.Len() >= 262144
-    }
-
-    // Forgets a part of what was too much, each second.
-    fn calm(&self, &desk desk) void {
-        if self.heard - self.calmed < 1000000000 return
-        self.calmed = self.heard
-        desk.noise = desk.noise / 4
-    }
-
-    // Does what is due when nothing came for long. Tells whether the other
-    // side is gone.
-    fn beat(&self, &desk desk) bool {
-        if desk.isIdling() {
-            desk.leave()
-            return false
-        }
-        if self.isPinged return true
-        self.isPinged = true
-        self.heard = now()
-        desk.ping()
-        false
-    }
 }
 
 methods desk {
@@ -172,9 +141,35 @@ methods pulse {
             return
         }
         if self.desk.isFlowing return
-        if self.clock.beat(&self.desk) {
-            self.fail(.Network(error = .Timeout))
+        if self.desk.isIdling() {
+            self.desk.leave()
+            return
         }
+        if self.clock.isPinged {
+            // The other side is gone.
+            self.fail(.Network(error = .Timeout))
+            return
+        }
+        self.clock.isPinged = true
+        self.clock.heard = now()
+        self.desk.ping()
+    }
+
+    // Tells whether to send now, though more may come.
+    fn isFull(&self) bool {
+        if self.desk.out.IsEmpty() {
+            self.clock.rounds = 0
+            return false
+        }
+        self.clock.rounds += 1
+        self.clock.rounds > 16 || self.desk.out.Len() >= 262144
+    }
+
+    // Forgets a part of what was too much, each second.
+    fn calm(&self) void {
+        if self.clock.heard - self.clock.calmed < 1000000000 return
+        self.clock.calmed = self.clock.heard
+        self.desk.noise = self.desk.noise / 4
     }
 }
 
@@ -270,7 +265,7 @@ task step($from own pulse, $calls Sender<Call>) own pulse {
         pulse.isOver = true
         return pulse
     }
-    if !pulse.clock.isFull(pulse.desk) return pulse
+    if !pulse.isFull() return pulse
     pulse.clock.rounds = 0
     const writing = spawn send($pulse)
     const written = $writing.wait()
@@ -312,7 +307,7 @@ task absorb($from own pulse, $arrival stream.Arrival) own pulse {
         Ok(next): {
             pulse.line = .Some(next)
             pulse.clock.hear()
-            pulse.clock.calm(&pulse.desk)
+            pulse.calm()
             pulse.read()
         }
         Err(reason): pulse.fail(.Network(error = reason))
